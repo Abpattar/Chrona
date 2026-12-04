@@ -22,7 +22,7 @@ import {
   callGemini,
   executeScheduleOperations,
   saveExtractedTasks,
-} from '../_lib/chrona.js'
+} from './_lib/chrona.js'
 
 export const config = {
   api: {
@@ -54,11 +54,14 @@ function parseMultipart(req) {
 }
 
 function getSlugPath(req) {
+  const r = req.query?.route
+  if (Array.isArray(r)) return r.join('/').replace(/^\/+|\/+$/g, '')
+  if (typeof r === 'string' && r.trim()) return r.trim().replace(/^\/+|\/+$/g, '')
   const s = req.query?.slug
-  if (Array.isArray(s)) return s.join('/')
-  if (typeof s === 'string') return s
+  if (Array.isArray(s)) return s.join('/').replace(/^\/+|\/+$/g, '')
+  if (typeof s === 'string' && s.trim()) return s.trim().replace(/^\/+|\/+$/g, '')
   const urlPath = (req.url || '').split('?')[0]
-  return urlPath.replace(/^\/api\/(?:v4\/)?/, '')
+  return urlPath.replace(/^\/api\/(?:v4\/)?/, '').replace(/^\/+|\/+$/g, '')
 }
 
 function otpDigest(userId, phone, code) {
@@ -556,6 +559,47 @@ export default async function handler(req, res) {
         preferredChannel: body.channel,
       })
       return res.status(200).json(resNotif)
+    }
+
+    // ── TASK ACTIONS & ITEM UPDATES ──────────────────────────────────────────
+    if ((route === 'tasks/complete' || route === 'tasks/skip') && req.method === 'POST') {
+      const body = await readJsonBody(req)
+      const taskId = body.task_id
+      if (!taskId) return res.status(400).json({ error: 'task_id is required' })
+      const isComplete = route === 'tasks/complete'
+      await supabase
+        .from('schedule_items')
+        .update({
+          status: isComplete ? 'completed' : 'skipped',
+          ...(isComplete ? { actual_end: new Date().toISOString() } : {}),
+          completion_note: body.note || (isComplete ? null : 'Deferred by user'),
+        })
+        .eq('id', taskId)
+        .eq('user_id', userId)
+      return res.status(200).json({ success: true, task_id: taskId, status: isComplete ? 'completed' : 'skipped' })
+    }
+
+    if (route.startsWith('schedule/items/') && ['PATCH', 'DELETE'].includes(req.method)) {
+      const itemId = decodeURIComponent(route.slice('schedule/items/'.length))
+      if (!itemId) return res.status(400).json({ error: 'Item id is required' })
+      if (req.method === 'DELETE') {
+        await supabase.from('schedule_items').delete().eq('id', itemId).eq('user_id', userId)
+        return res.status(200).json({ success: true, id: itemId })
+      }
+      const body = await readJsonBody(req)
+      const allowed = {}
+      for (const key of ['title', 'status', 'start_time', 'end_time', 'priority', 'flexibility', 'completion_note']) {
+        if (body[key] !== undefined) allowed[key] = body[key]
+      }
+      const { data, error } = await supabase
+        .from('schedule_items')
+        .update(allowed)
+        .eq('id', itemId)
+        .eq('user_id', userId)
+        .select()
+        .single()
+      if (error) return res.status(500).json({ error: error.message })
+      return res.status(200).json({ success: true, item: data })
     }
 
     return res.status(404).json({ detail: `Route not found: ${route}` })

@@ -4,44 +4,52 @@
     "framework": "vite",
     "rewrites": [
         {
-            "source": "/api/auth/(.*)",
-            "destination": "/api/v4/auth/$1"
+            "source": "/api/auth/:rest*",
+            "destination": "/api/v4?route=auth/:rest*"
         },
         {
-            "source": "/api/voice/(.*)",
-            "destination": "/api/v4/voice/$1"
+            "source": "/api/voice/:rest*",
+            "destination": "/api/v4?route=voice/:rest*"
         },
         {
-            "source": "/api/repair/(.*)",
-            "destination": "/api/v4/repair/$1"
+            "source": "/api/repair/:rest*",
+            "destination": "/api/v4?route=repair/:rest*"
         },
         {
-            "source": "/api/integrations/(.*)",
-            "destination": "/api/v4/integrations/$1"
+            "source": "/api/integrations/:rest*",
+            "destination": "/api/v4?route=integrations/:rest*"
         },
         {
             "source": "/api/integrations",
-            "destination": "/api/v4/integrations"
+            "destination": "/api/v4?route=integrations"
         },
         {
-            "source": "/api/notifications/(.*)",
-            "destination": "/api/v4/notifications/$1"
+            "source": "/api/notifications/:rest*",
+            "destination": "/api/v4?route=notifications/:rest*"
         },
         {
             "source": "/api/notifications",
-            "destination": "/api/v4/notifications"
+            "destination": "/api/v4?route=notifications"
         },
         {
-            "source": "/api/calendar/(.*)",
-            "destination": "/api/v4/calendar/$1"
+            "source": "/api/calendar/:rest*",
+            "destination": "/api/v4?route=calendar/:rest*"
         },
         {
             "source": "/api/schedule/fixed",
-            "destination": "/api/v4/schedule/fixed"
+            "destination": "/api/v4?route=schedule/fixed"
         },
         {
-            "source": "/api/(.*)",
-            "destination": "/api/$1"
+            "source": "/api/schedule/items/:id",
+            "destination": "/api/v4?route=schedule/items/:id"
+        },
+        {
+            "source": "/api/tasks/:action",
+            "destination": "/api/v4?route=tasks/:action"
+        },
+        {
+            "source": "/api/:rest*",
+            "destination": "/api/:rest*"
         },
         {
             "source": "/(.*)",
