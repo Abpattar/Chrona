@@ -8,7 +8,7 @@ import {
 } from '../_lib/chrona.js'
 
 export default async function handler(req, res) {
-  setCors(res, 'GET, OPTIONS')
+  setCors(res, 'GET, POST, OPTIONS')
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end()
@@ -18,6 +18,33 @@ export default async function handler(req, res) {
   if (!userId) return
   const tzCtx = getTimezoneContext(req)
   const supabase = getSupabase()
+
+  if (req.method === 'POST') {
+    let body = req.body
+    if (typeof body === 'string') {
+      try { body = JSON.parse(body) } catch { body = {} }
+    }
+    body = body || {}
+    const title = String(body.title || '').trim()
+    if (!title) return res.status(400).json({ detail: 'title is required' })
+    const row = {
+      user_id: userId,
+      title,
+      task_type: body.task_type || 'task',
+      start_time: body.start_time || null,
+      end_time: body.end_time || null,
+      deadline: body.deadline || null,
+      priority: Math.max(1, Math.min(4, Number(body.priority) || 3)),
+      flexibility: body.flexibility !== false,
+      status: body.status || 'scheduled',
+      completion_note: body.completion_note || null,
+    }
+    if (!supabase) return res.status(200).json({ success: true, item: enrichScheduleItem({ id: `local-${Date.now()}`, ...row }) })
+    const { data, error } = await supabase.from('schedule_items').insert(row).select().single()
+    if (error) return res.status(500).json({ detail: error.message })
+    return res.status(200).json({ success: true, item: enrichScheduleItem(data) })
+  }
+
   let items = []
 
   if (supabase) {
