@@ -237,19 +237,19 @@ export default function Integrations() {
   if (loading) {
     return (
       <div className="flex-1 flex items-center justify-center">
-        <div className="w-7 h-7 rounded-full border-2 border-slate-700 border-t-cyan-400 animate-spin" />
+        <div className="w-7 h-7 rounded-full border-2 border-white/15 border-t-amber-400 animate-spin" />
       </div>
     )
   }
 
   return (
-    <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 max-w-5xl mx-auto w-full space-y-4">
+    <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-5 max-w-6xl mx-auto w-full space-y-5">
       {statusMsg && (
         <div
-          className={`px-4 py-2.5 rounded-xl border text-xs font-mono ${
+          className={`px-4 py-2.5 rounded-2xl border text-xs font-mono backdrop-blur-xl ${
             statusMsg.type === 'error'
-              ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
-              : 'bg-cyan-950/50 border-cyan-500/40 text-cyan-200'
+              ? 'bg-rose-950/70 border-rose-500/40 text-rose-200'
+              : 'bg-[#1e1c19]/90 border-amber-400/40 text-amber-200'
           }`}
         >
           {statusMsg.msg}
@@ -257,17 +257,17 @@ export default function Integrations() {
       )}
 
       {/* Header + Sub-tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/10">
         <div>
-          <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight font-cinzel">
+          <h1 className="text-xl sm:text-2xl font-light text-white tracking-tight">
             Integrations, Alerts & Cronos Repair
           </h1>
-          <p className="text-xs font-mono text-slate-400">
+          <p className="text-xs font-mono text-neutral-400 mt-0.5">
             Account: {user?.email || 'Authenticated User'} · Strict Data Isolation Active
           </p>
         </div>
 
-        <div className="flex items-center bg-[#0b0f1a] p-1 rounded-xl border border-slate-800 gap-1 flex-wrap">
+        <div className="flex items-center bg-[#1e1c18]/85 p-1 rounded-full border border-white/10 gap-1 flex-wrap shadow-inner">
           {[
             { id: 'calendars', label: '📅 Calendars' },
             { id: 'apps', label: '⚡ Free Apps' },
@@ -277,10 +277,10 @@ export default function Integrations() {
             <button
               key={t.id}
               onClick={() => setTab(t.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+              className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition-all ${
                 tab === t.id
-                  ? 'bg-gradient-to-b from-[#182338] to-[#111929] text-white border border-cyan-500/30'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-white/15 text-white border border-white/15 shadow-sm'
+                  : 'text-neutral-400 hover:text-white'
               }`}
             >
               {t.label}
@@ -293,36 +293,36 @@ export default function Integrations() {
       {tab === 'calendars' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {/* Google Calendar */}
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 space-y-3">
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-100">Google Calendar (2-Way Sync)</h2>
-              <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+              <h2 className="text-sm font-semibold text-white">Google Calendar (2-Way Sync)</h2>
+              <span className={`text-[10px] font-mono px-2.5 py-0.5 rounded-full border ${
                 connectedMap.google_calendar
                   ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                  : 'bg-slate-800 text-slate-400 border-slate-700'
+                  : 'bg-white/5 text-neutral-300 border-white/15'
               }`}>
                 {connectedMap.google_calendar ? 'Connected' : (integData?.google_oauth?.oauth_configured ? 'Ready' : 'ICS Fallback Available')}
               </span>
             </div>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-neutral-300/80">
               Syncs Google Calendar events as fixed commitments without duplicates and pushes Chrona tasks back.
             </p>
             {!integData?.google_oauth?.oauth_configured && (
-              <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] font-mono text-amber-200">
+              <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-400/25 text-[11px] font-mono text-amber-200">
                 Set GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET in .env for OAuth 2.0, OR paste your free Google Calendar Secret ICS URL on the right!
               </div>
             )}
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 pt-1">
               <button
                 onClick={handleGoogleConnect}
-                className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/35 text-cyan-200"
+                className="px-4 py-2 rounded-full text-xs font-medium bg-white/10 hover:bg-white/15 border border-white/15 text-white transition-all"
               >
                 Connect Google OAuth
               </button>
               {connectedMap.google_calendar && (
                 <button
                   onClick={handleGoogleSync}
-                  className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300"
+                  className="px-4 py-2 rounded-full text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 transition-all"
                 >
                   ↻ Sync Now
                 </button>
@@ -331,19 +331,19 @@ export default function Integrations() {
           </div>
 
           {/* Universal ICS / Google Secret ICS / Apple / Outlook */}
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 space-y-3">
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-100">Universal ICS / iCal Sync (Free)</h2>
+              <h2 className="text-sm font-semibold text-white">Universal ICS / iCal Sync (Free)</h2>
               {connectedMap.ics_feed && (
                 <button
                   onClick={() => api.icsSync().then((r) => { notifyBanner(`Synced ${r.imported} new, ${r.skipped_duplicates} existing`); loadAll() }).catch((e) => notifyBanner(e.message, 'error'))}
-                  className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-500/30 text-cyan-300"
+                  className="text-[11px] font-mono px-3 py-1 rounded-full bg-white/10 border border-white/15 text-amber-200"
                 >
                   ↻ Re-sync
                 </button>
               )}
             </div>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-neutral-300/80">
               Works with Google Calendar Secret iCal URL, Apple Calendar, Outlook, and college timetables with zero duplicates.
             </p>
             <form onSubmit={handleIcsConnect} className="flex gap-2">
@@ -353,17 +353,17 @@ export default function Integrations() {
                 value={icsUrl}
                 onChange={(e) => setIcsUrl(e.target.value)}
                 placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
-                className="flex-1 px-3 py-2 rounded-xl bg-[#070a12] border border-slate-700 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500/60"
+                className="flex-1 px-3.5 py-2 rounded-2xl bg-black/35 border border-white/15 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/50"
               />
               <button
                 type="submit"
-                className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-cyan-600 to-blue-600 text-white"
+                className="px-4 py-2 rounded-full text-xs font-medium bg-white/15 hover:bg-white/20 border border-white/15 text-white transition-all"
               >
                 Sync URL
               </button>
             </form>
             <div className="flex flex-wrap items-center gap-2 pt-1">
-              <label className="cursor-pointer px-3 py-1.5 rounded-lg text-xs font-mono bg-white/[0.04] hover:bg-white/[0.08] border border-slate-700 text-slate-300">
+              <label className="cursor-pointer px-3.5 py-1.5 rounded-full text-xs font-mono bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-neutral-200 transition-all">
                 📂 Import .ics File
                 <input type="file" accept=".ics,text/calendar" className="hidden" onChange={handleIcsFile} />
               </label>
@@ -371,14 +371,14 @@ export default function Integrations() {
                 href={`${API_BASE}/api/integrations/ics/export`}
                 target="_blank"
                 rel="noreferrer"
-                className="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/[0.04] hover:bg-white/[0.08] border border-slate-700 text-cyan-300"
+                className="px-3.5 py-1.5 rounded-full text-xs font-mono bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-amber-200 transition-all"
               >
                 ⬇ Export Chrona .ics
               </a>
             </div>
             {feedUrl && (
-              <div className="p-2.5 rounded-xl bg-[#070a12] border border-slate-800 text-[10px] font-mono text-slate-400 break-all">
-                <span className="text-cyan-400">Your Subscribe Feed:</span> {feedUrl}
+              <div className="p-2.5 rounded-2xl bg-black/35 border border-white/10 text-[10px] font-mono text-neutral-400 break-all">
+                <span className="text-amber-300">Your Subscribe Feed:</span> {feedUrl}
               </div>
             )}
           </div>
@@ -389,37 +389,37 @@ export default function Integrations() {
       {tab === 'apps' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {/* Focus Timer */}
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 space-y-3">
-            <h2 className="text-sm font-bold text-slate-100">⏱️ Built-in Focus & Pomodoro Timer</h2>
-            <p className="text-xs text-slate-400">
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas space-y-3">
+            <h2 className="text-sm font-semibold text-white">⏱️ Built-in Focus & Pomodoro Timer</h2>
+            <p className="text-xs text-neutral-300/80">
               Start a live focus timer on any scheduled task or launch a quick 25-minute deep-work session.
             </p>
             <button
               onClick={() => setActiveTimerTask({ title: 'Deep Focus Session', duration_minutes: 25 })}
-              className="px-4 py-2 rounded-xl text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200"
+              className="px-4 py-2 rounded-full text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 transition-all"
             >
               ▶ Launch 25m Focus Timer
             </button>
           </div>
 
           {/* Amazon & Food Delivery Parser */}
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 space-y-3">
-            <h2 className="text-sm font-bold text-slate-100">📦 Amazon & Food Delivery Scheduler</h2>
-            <p className="text-xs text-slate-400">
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas space-y-3">
+            <h2 className="text-sm font-semibold text-white">📦 Amazon & Food Delivery Scheduler</h2>
+            <p className="text-xs text-neutral-300/80">
               Paste a delivery SMS/email (e.g. "Amazon package arriving tomorrow at 4pm") to reserve your availability window & attach tracking links.
             </p>
-            <form onSubmit={handleDeliveryParse} className="space-y-2">
+            <form onSubmit={handleDeliveryParse} className="space-y-2.5">
               <input
                 type="text"
                 required
                 value={deliveryText}
                 onChange={(e) => setDeliveryText(e.target.value)}
                 placeholder="e.g. Amazon package arriving today at 6:30 PM"
-                className="w-full px-3 py-2 rounded-xl bg-[#070a12] border border-slate-700 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500/60"
+                className="w-full px-3.5 py-2 rounded-2xl bg-black/35 border border-white/15 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/50"
               />
               <button
                 type="submit"
-                className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200"
+                className="px-4 py-2 rounded-full text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 transition-all"
               >
                 Schedule Delivery Window
               </button>
@@ -432,12 +432,12 @@ export default function Integrations() {
           </div>
 
           {/* Todoist Free Personal API */}
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 space-y-3">
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-100">✅ Todoist Personal Sync (Free)</h2>
+              <h2 className="text-sm font-semibold text-white">✅ Todoist Personal Sync (Free)</h2>
               {connectedMap.todoist && <span className="text-[10px] font-mono text-emerald-300">Connected</span>}
             </div>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-neutral-300/80">
               Connect your free Todoist API token to import pending tasks with priority & deadline mapping.
             </p>
             <form onSubmit={handleTodoistConnect} className="flex gap-2">
@@ -447,21 +447,21 @@ export default function Integrations() {
                 value={todoistToken}
                 onChange={(e) => setTodoistToken(e.target.value)}
                 placeholder="Paste Todoist API Token"
-                className="flex-1 px-3 py-2 rounded-xl bg-[#070a12] border border-slate-700 text-xs text-slate-200"
+                className="flex-1 px-3.5 py-2 rounded-2xl bg-black/35 border border-white/15 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/50"
               />
-              <button type="submit" className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-cyan-600/25 border border-cyan-500/35 text-cyan-200">
+              <button type="submit" className="px-4 py-2 rounded-full text-xs font-medium bg-white/15 hover:bg-white/20 border border-white/15 text-white transition-all">
                 Connect
               </button>
             </form>
           </div>
 
           {/* Free ntfy.sh / Webhook Bridge */}
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 space-y-3">
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-100">🔔 ntfy.sh / n8n / IFTTT Webhook (Free)</h2>
+              <h2 className="text-sm font-semibold text-white">🔔 ntfy.sh / n8n / IFTTT Webhook (Free)</h2>
               {connectedMap.webhook && <span className="text-[10px] font-mono text-emerald-300">Connected</span>}
             </div>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-neutral-300/80">
               Receive instant free phone push notifications via https://ntfy.sh/your-topic or trigger n8n/IFTTT workflows on schedule changes.
             </p>
             <form onSubmit={handleWebhookConnect} className="flex gap-2">
@@ -471,9 +471,9 @@ export default function Integrations() {
                 value={webhookUrl}
                 onChange={(e) => setWebhookUrl(e.target.value)}
                 placeholder="https://ntfy.sh/chrona-yourname"
-                className="flex-1 px-3 py-2 rounded-xl bg-[#070a12] border border-slate-700 text-xs text-slate-200"
+                className="flex-1 px-3.5 py-2 rounded-2xl bg-black/35 border border-white/15 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/50"
               />
-              <button type="submit" className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-cyan-600/25 border border-cyan-500/35 text-cyan-200">
+              <button type="submit" className="px-4 py-2 rounded-full text-xs font-medium bg-white/15 hover:bg-white/20 border border-white/15 text-white transition-all">
                 Save
               </button>
             </form>
@@ -484,10 +484,10 @@ export default function Integrations() {
       {/* TAB 3: PHONE VERIFICATION & NOTIFICATIONS */}
       {tab === 'alerts' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 space-y-4">
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-100">📱 Phone Verification (WhatsApp / SMS)</h2>
-              <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+              <h2 className="text-sm font-semibold text-white">📱 Phone Verification (WhatsApp / SMS)</h2>
+              <span className={`text-[10px] font-mono px-2.5 py-0.5 rounded-full border ${
                 capabilities?.phone_verified
                   ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
                   : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
@@ -496,7 +496,7 @@ export default function Integrations() {
               </span>
             </div>
 
-            <div className="p-2.5 rounded-xl bg-[#070a12] border border-slate-800 text-[11px] font-mono text-slate-400 space-y-1">
+            <div className="p-3 rounded-2xl bg-black/35 border border-white/10 text-[11px] font-mono text-neutral-300 space-y-1">
               <div>SMS Provider (Twilio): {capabilities?.capabilities?.sms_configured ? '✅ Ready' : '⚠️ Missing TWILIO_SMS_FROM / keys in .env'}</div>
               <div>WhatsApp Provider: {capabilities?.capabilities?.whatsapp_configured ? '✅ Ready' : '⚠️ Missing WHATSAPP / TWILIO_WHATSAPP_FROM in .env'}</div>
               <div>In-App & Webhook Alerts: ✅ Active</div>
@@ -504,14 +504,14 @@ export default function Integrations() {
 
             <form onSubmit={handleStartPhoneVerification} className="space-y-3">
               <div>
-                <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">Phone Number (E.164)</label>
+                <label className="block text-[10px] font-mono uppercase text-neutral-400 mb-1">Phone Number (E.164)</label>
                 <input
                   type="tel"
                   required
                   value={phoneInput}
                   onChange={(e) => setPhoneInput(e.target.value)}
                   placeholder="+919876543210"
-                  className="w-full px-3 py-2 rounded-xl bg-[#070a12] border border-slate-700 text-xs text-slate-200 font-mono"
+                  className="w-full px-3.5 py-2 rounded-2xl bg-black/35 border border-white/15 text-xs text-white font-mono focus:outline-none focus:border-amber-400/50"
                 />
               </div>
               <div className="flex items-center gap-2">
@@ -520,10 +520,10 @@ export default function Integrations() {
                     key={ch}
                     type="button"
                     onClick={() => setChannel(ch)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold uppercase ${
+                    className={`px-3.5 py-1.5 rounded-full text-xs font-medium uppercase transition-all ${
                       channel === ch
-                        ? 'bg-cyan-500/20 border border-cyan-500/40 text-cyan-200'
-                        : 'bg-[#070a12] border border-slate-800 text-slate-400'
+                        ? 'bg-white/15 border border-white/25 text-white'
+                        : 'bg-black/30 border border-white/10 text-neutral-400'
                     }`}
                   >
                     {ch}
@@ -531,15 +531,15 @@ export default function Integrations() {
                 ))}
                 <button
                   type="submit"
-                  className="ml-auto px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-cyan-600 to-blue-600 text-white"
+                  className="ml-auto px-4 py-1.5 rounded-full text-xs font-medium bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-amber-200 transition-all"
                 >
-                  Send Verification Code
+                  Send Code
                 </button>
               </div>
             </form>
 
             {otpSent && (
-              <form onSubmit={handleVerifyOtp} className="flex gap-2 pt-2 border-t border-slate-800">
+              <form onSubmit={handleVerifyOtp} className="flex gap-2 pt-2 border-t border-white/10">
                 <input
                   type="text"
                   required
@@ -547,57 +547,57 @@ export default function Integrations() {
                   value={otpCode}
                   onChange={(e) => setOtpCode(e.target.value)}
                   placeholder="6-digit OTP"
-                  className="flex-1 px-3 py-2 rounded-xl bg-[#070a12] border border-cyan-500/40 text-xs font-mono text-white"
+                  className="flex-1 px-3.5 py-2 rounded-2xl bg-black/35 border border-amber-400/40 text-xs font-mono text-white"
                 />
-                <button type="submit" className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 text-white">
+                <button type="submit" className="px-4 py-2 rounded-full text-xs font-medium bg-emerald-500/25 border border-emerald-400/40 text-emerald-200">
                   Verify OTP
                 </button>
               </form>
             )}
 
-            <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center gap-2">
-              <input type="time" value={wakeTime} onChange={(e) => setWakeTime(e.target.value)} className="px-2 py-1 rounded bg-[#070a12] border border-slate-700 text-xs font-mono text-slate-200" />
-              <span className="text-xs text-slate-500">to</span>
-              <input type="time" value={sleepTime} onChange={(e) => setSleepTime(e.target.value)} className="px-2 py-1 rounded bg-[#070a12] border border-slate-700 text-xs font-mono text-slate-200" />
-              <button onClick={handleSavePrefs} className="px-3 py-1.5 rounded-lg text-xs bg-white/[0.06] border border-slate-700 text-slate-200">
+            <div className="pt-3 border-t border-white/10 flex flex-wrap items-center gap-2">
+              <input type="time" value={wakeTime} onChange={(e) => setWakeTime(e.target.value)} className="px-2.5 py-1 rounded-xl bg-black/35 border border-white/15 text-xs font-mono text-white" />
+              <span className="text-xs text-neutral-400">to</span>
+              <input type="time" value={sleepTime} onChange={(e) => setSleepTime(e.target.value)} className="px-2.5 py-1 rounded-xl bg-black/35 border border-white/15 text-xs font-mono text-white" />
+              <button onClick={handleSavePrefs} className="px-3.5 py-1.5 rounded-full text-xs bg-white/[0.08] border border-white/15 text-neutral-200">
                 Save Hours
               </button>
-              <button onClick={handleTestNotification} className="ml-auto px-3 py-1.5 rounded-lg text-xs bg-cyan-500/15 border border-cyan-500/35 text-cyan-200">
+              <button onClick={handleTestNotification} className="ml-auto px-3.5 py-1.5 rounded-full text-xs bg-white/15 border border-white/15 text-white">
                 Send Test Alert
               </button>
             </div>
           </div>
 
           {/* Notification Delivery Log */}
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 flex flex-col max-h-[460px]">
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas flex flex-col max-h-[460px]">
             <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm font-bold text-slate-100">Notification Delivery Log</h2>
+              <h2 className="text-sm font-semibold text-white">Notification Delivery Log</h2>
               <button
                 onClick={() => api.markNotificationsRead().then(loadAll)}
-                className="text-[11px] font-mono text-cyan-400 hover:text-cyan-300"
+                className="text-[11px] font-mono text-amber-300 hover:text-amber-200"
               >
                 Mark all read
               </button>
             </div>
             <div className="flex-1 overflow-y-auto space-y-2 pr-1">
               {notifications.length === 0 ? (
-                <p className="text-xs font-mono text-slate-500">No notifications logged yet.</p>
+                <p className="text-xs font-mono text-neutral-400">No notifications logged yet.</p>
               ) : (
                 notifications.map((n) => (
-                  <div key={n.id} className="p-3 rounded-xl bg-[#070a12] border border-slate-800/90 space-y-1">
+                  <div key={n.id} className="p-3 rounded-2xl bg-black/35 border border-white/10 space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-200">{n.title}</span>
-                      <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded uppercase ${
+                      <span className="text-xs font-semibold text-white">{n.title}</span>
+                      <span className={`text-[9px] font-mono px-2 py-0.5 rounded-full uppercase ${
                         n.status === 'sent' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'
                       }`}>
                         {n.channel} · {n.status}
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-400">{n.body}</p>
+                    <p className="text-[11px] text-neutral-300">{n.body}</p>
                     {n.error_detail && (
                       <p className="text-[10px] font-mono text-rose-300">Note: {n.error_detail}</p>
                     )}
-                    <p className="text-[9px] font-mono text-slate-500">{dayjs(n.created_at).format('MMM D, h:mm A')}</p>
+                    <p className="text-[9px] font-mono text-neutral-500">{dayjs(n.created_at).format('MMM D, h:mm A')}</p>
                   </div>
                 ))
               )}
@@ -609,49 +609,49 @@ export default function Integrations() {
       {/* TAB 4: CRONOS ADAPTIVE DAY REPAIR */}
       {tab === 'repair' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <form onSubmit={handleRunCronosRepair} className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 space-y-3">
-            <h2 className="text-sm font-bold text-slate-100">🛡️ Trigger Cronos Adaptive Day Repair</h2>
-            <p className="text-xs text-slate-400">
+          <form onSubmit={handleRunCronosRepair} className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas space-y-3">
+            <h2 className="text-sm font-semibold text-white">🛡️ Trigger Cronos Adaptive Day Repair</h2>
+            <p className="text-xs text-neutral-300/80">
               Add an unexpected commitment and let Cronos detect conflicts, preserve fixed anchors, recalculate priorities/urgencies, re-place affected tasks, explain changes, and notify you.
             </p>
             <div>
-              <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">Unexpected Event Title</label>
+              <label className="block text-[10px] font-mono uppercase text-neutral-400 mb-1">Unexpected Event Title</label>
               <input
                 type="text"
                 required
                 value={disruptionTitle}
                 onChange={(e) => setDisruptionTitle(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-[#070a12] border border-slate-700 text-xs text-slate-200"
+                className="w-full px-3.5 py-2 rounded-2xl bg-black/35 border border-white/15 text-xs text-white focus:outline-none focus:border-amber-400/50"
               />
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">Start</label>
+                <label className="block text-[10px] font-mono uppercase text-neutral-400 mb-1">Start</label>
                 <input
                   type="datetime-local"
                   value={disruptionStart}
                   onChange={(e) => setDisruptionStart(e.target.value)}
-                  className="w-full px-2.5 py-2 rounded-xl bg-[#070a12] border border-slate-700 text-xs font-mono text-slate-200"
+                  className="w-full px-3 py-2 rounded-2xl bg-black/35 border border-white/15 text-xs font-mono text-white"
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">End</label>
+                <label className="block text-[10px] font-mono uppercase text-neutral-400 mb-1">End</label>
                 <input
                   type="datetime-local"
                   value={disruptionEnd}
                   onChange={(e) => setDisruptionEnd(e.target.value)}
-                  className="w-full px-2.5 py-2 rounded-xl bg-[#070a12] border border-slate-700 text-xs font-mono text-slate-200"
+                  className="w-full px-3 py-2 rounded-2xl bg-black/35 border border-white/15 text-xs font-mono text-white"
                 />
               </div>
             </div>
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-cyan-600 to-blue-600 text-white"
+              className="w-full py-2.5 rounded-full text-xs font-semibold bg-[#1e1c19]/95 hover:bg-[#2b2723] border border-amber-400/35 text-amber-200 transition-all shadow-lg"
             >
               ⚡ Run Cronos Day Repair
             </button>
             {repairResult && (
-              <div className="p-3 rounded-xl bg-cyan-950/30 border border-cyan-500/30 text-xs text-cyan-100 space-y-1.5">
+              <div className="p-3 rounded-2xl bg-black/40 border border-amber-400/30 text-xs text-neutral-100 space-y-1.5">
                 <p className="font-semibold">{repairResult.explanation}</p>
                 {repairResult.changes?.map((c, idx) => (
                   <p key={idx} className="text-[11px] font-mono text-amber-300">
@@ -662,19 +662,19 @@ export default function Integrations() {
             )}
           </form>
 
-          <div className="rounded-2xl p-5 bg-[#0e1422]/90 border border-slate-800/80 flex flex-col max-h-[440px]">
-            <h2 className="text-sm font-bold text-slate-100 mb-3">Cronos Repair Audit History</h2>
+          <div className="rounded-[26px] p-5 sm:p-6 card-sunset-ideas flex flex-col max-h-[440px]">
+            <h2 className="text-sm font-semibold text-white mb-3">Cronos Repair Audit History</h2>
             <div className="flex-1 overflow-y-auto space-y-2 pr-1">
               {repairLogs.length === 0 ? (
-                <p className="text-xs font-mono text-slate-500">No day repairs logged yet.</p>
+                <p className="text-xs font-mono text-neutral-400">No day repairs logged yet.</p>
               ) : (
                 repairLogs.map((log) => (
-                  <div key={log.id} className="p-3 rounded-xl bg-[#070a12] border border-slate-800 space-y-1">
+                  <div key={log.id} className="p-3 rounded-2xl bg-black/35 border border-white/10 space-y-1">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold text-amber-300">⚡ {log.disruption_title}</span>
-                      <span className="text-[9px] font-mono text-slate-500">{dayjs(log.created_at).format('MMM D, h:mm A')}</span>
+                      <span className="text-[9px] font-mono text-neutral-500">{dayjs(log.created_at).format('MMM D, h:mm A')}</span>
                     </div>
-                    <p className="text-[11px] text-slate-300">{log.explanation}</p>
+                    <p className="text-[11px] text-neutral-300">{log.explanation}</p>
                   </div>
                 ))
               )}

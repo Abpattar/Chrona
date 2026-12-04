@@ -36,107 +36,98 @@ export function getNodeTheme(item) {
 
   if (isCompleted) {
     return {
-      border: 'rgba(52, 211, 153, 0.45)',
-      cardBg: 'linear-gradient(155deg, rgba(16, 42, 36, 0.94), rgba(10, 22, 20, 0.96))',
-      pinColor: '#34d399',
-      glow: '0 0 20px rgba(16, 185, 129, 0.16)',
-      badgeBg: 'rgba(16, 185, 129, 0.18)',
+      border: 'rgba(52, 211, 153, 0.35)',
+      cardBg: 'linear-gradient(165deg, rgba(16, 36, 30, 0.88), rgba(10, 20, 18, 0.94))',
+      accentColor: '#34d399',
+      glow: '0 0 24px rgba(52, 211, 153, 0.16)',
+      badgeBg: 'rgba(16, 185, 129, 0.16)',
+      badgeBorder: 'rgba(52, 211, 153, 0.3)',
       badgeText: '#34d399',
-      label: '✓ FULFILLED',
-      textStyle: 'line-through text-slate-400',
+      icon: '✓',
+      label: 'FULFILLED',
+      textStyle: 'line-through text-neutral-400',
     }
   }
 
   if (isPending) {
     return {
-      border: 'rgba(192, 132, 252, 0.45)',
-      cardBg: 'linear-gradient(155deg, rgba(35, 22, 54, 0.94), rgba(16, 12, 28, 0.96))',
-      pinColor: '#c084fc',
-      glow: '0 0 20px rgba(168, 85, 247, 0.18)',
-      badgeBg: 'rgba(168, 85, 247, 0.2)',
+      border: 'rgba(192, 132, 252, 0.35)',
+      cardBg: 'linear-gradient(165deg, rgba(32, 22, 48, 0.88), rgba(16, 12, 26, 0.94))',
+      accentColor: '#c084fc',
+      glow: '0 0 24px rgba(192, 132, 252, 0.18)',
+      badgeBg: 'rgba(192, 132, 252, 0.16)',
+      badgeBorder: 'rgba(192, 132, 252, 0.3)',
       badgeText: '#d8b4fe',
-      label: '⏳ UNASSIGNED',
+      icon: '⏳',
+      label: 'FLEXIBLE',
       textStyle: 'text-purple-100 font-medium',
     }
   }
 
   if (movability === 'immovable') {
     return {
-      border: 'rgba(226, 232, 240, 0.36)',
-      cardBg: 'linear-gradient(155deg, rgba(28, 35, 52, 0.96), rgba(14, 18, 29, 0.98))',
-      pinColor: '#f8fafc',
-      glow: '0 0 22px rgba(248, 250, 252, 0.1)',
-      badgeBg: 'rgba(248, 250, 252, 0.14)',
+      border: 'rgba(255, 255, 255, 0.18)',
+      cardBg: 'linear-gradient(165deg, rgba(28, 30, 38, 0.9), rgba(16, 18, 24, 0.95))',
+      accentColor: '#f8fafc',
+      glow: '0 0 24px rgba(255, 255, 255, 0.1)',
+      badgeBg: 'rgba(255, 255, 255, 0.1)',
+      badgeBorder: 'rgba(255, 255, 255, 0.22)',
       badgeText: '#f8fafc',
-      label: '◈ ANCHOR',
-      textStyle: 'text-slate-50 font-semibold',
+      icon: '◈',
+      label: 'ANCHOR',
+      textStyle: 'text-white font-semibold',
     }
   }
 
   if (movability === 'negotiable') {
     return {
-      border: 'rgba(245, 158, 11, 0.45)',
-      cardBg: 'linear-gradient(155deg, rgba(42, 31, 18, 0.94), rgba(19, 15, 12, 0.97))',
-      pinColor: '#fbbf24',
-      glow: '0 0 20px rgba(245, 158, 11, 0.16)',
-      badgeBg: 'rgba(245, 158, 11, 0.18)',
+      border: 'rgba(245, 158, 11, 0.35)',
+      cardBg: 'linear-gradient(165deg, rgba(42, 32, 18, 0.88), rgba(20, 16, 10, 0.94))',
+      accentColor: '#fbbf24',
+      glow: '0 0 24px rgba(245, 158, 11, 0.18)',
+      badgeBg: 'rgba(245, 158, 11, 0.16)',
+      badgeBorder: 'rgba(245, 158, 11, 0.3)',
       badgeText: '#fcd34d',
-      label: isRescheduled ? '↻ ALIGNED' : '✧ PRIORITY',
-      textStyle: 'text-amber-50 font-semibold',
+      icon: '✧',
+      label: isRescheduled ? 'ALIGNED' : 'PRIORITY',
+      textStyle: 'text-amber-100 font-semibold',
     }
   }
 
   return {
-    border: 'rgba(56, 189, 248, 0.42)',
-    cardBg: 'linear-gradient(155deg, rgba(16, 36, 52, 0.94), rgba(10, 18, 29, 0.97))',
-    pinColor: '#38bdf8',
-    glow: '0 0 20px rgba(56, 189, 248, 0.16)',
-    badgeBg: 'rgba(56, 189, 248, 0.18)',
+    border: 'rgba(56, 189, 248, 0.32)',
+    cardBg: 'linear-gradient(165deg, rgba(16, 34, 48, 0.88), rgba(10, 18, 28, 0.94))',
+    accentColor: '#38bdf8',
+    glow: '0 0 24px rgba(56, 189, 248, 0.16)',
+    badgeBg: 'rgba(56, 189, 248, 0.16)',
+    badgeBorder: 'rgba(56, 189, 248, 0.28)',
     badgeText: '#7dd3fc',
-    label: isRescheduled ? '✦ RESCHEDULED' : '✦ FLUID',
-    textStyle: 'text-cyan-50 font-medium',
+    icon: '✦',
+    label: isRescheduled ? 'RESCHEDULED' : 'FLUID',
+    textStyle: 'text-cyan-100 font-medium',
   }
 }
 
-// ── Realistic 3D Push-Pin Cap ─────────────────────────────────────────────────
-function PushPin({ color = '#38bdf8' }) {
-  return (
-    <div
-      className="absolute -top-3 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center pointer-events-none"
-      aria-hidden="true"
-    >
-      <div
-        className="w-4 h-4 rounded-full border border-white/50"
-        style={{
-          background: `radial-gradient(circle at 32% 28%, #ffffff 0%, ${color} 45%, #0f172a 100%)`,
-          boxShadow: `0 0 12px ${color}99, 0 5px 8px rgba(0,0,0,0.9)`,
-        }}
-      />
-      <div className="w-[2px] h-2 bg-gradient-to-b from-slate-200 to-slate-600 -mt-0.5 rounded-b-full shadow" />
-    </div>
-  )
-}
-
-// ── Background Pin-Board Column Zone ──────────────────────────────────────────
+// ── Background Column Zone Frame ───────────────────────────────────────────
 function BoardZoneNode({ data }) {
   const { width, height, accentColor } = data
   return (
     <div
-      className="rounded-3xl pointer-events-none"
+      className="rounded-3xl pointer-events-none backdrop-blur-xs"
       style={{
         width: `${width}px`,
         height: `${height}px`,
-        background: 'linear-gradient(180deg, rgba(17, 24, 39, 0.55) 0%, rgba(10, 14, 24, 0.35) 100%)',
-        border: `1px dashed ${accentColor}30`,
-        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04), 0 16px 40px rgba(0,0,0,0.35)',
+        background: 'linear-gradient(180deg, rgba(255, 255, 255, 0.015) 0%, rgba(18, 16, 30, 0.15) 100%)',
+        border: `1px dashed ${accentColor}24`,
+        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04)',
       }}
     />
   )
 }
 
-// ── Pinned Task Note Card ─────────────────────────────────────────────────────
+// ── Ultra-Sleek Frosted Task Card Node ───────────────────────────────────────
 function ScheduleTaskNode({ data }) {
-  const { item, tiltDeg = 0, onComplete, onReschedule, onDelete, onExplain } = data
+  const { item, onComplete, onReschedule, onDelete, onExplain } = data
   const theme = getNodeTheme(item)
 
   const hasStartTime = !!item.start_time
@@ -152,85 +143,81 @@ function ScheduleTaskNode({ data }) {
 
   return (
     <div
-      className="relative px-3.5 pt-4 pb-3 w-[244px] rounded-xl transition-all duration-200 hover:!rotate-0 hover:scale-[1.03] hover:z-30 group cursor-grab active:cursor-grabbing"
+      className="relative px-4 py-3.5 w-[256px] rounded-2xl transition-all duration-200 hover:scale-[1.02] hover:z-30 group cursor-grab active:cursor-grabbing backdrop-blur-2xl"
       style={{
         background: theme.cardBg,
         border: `1px solid ${theme.border}`,
-        boxShadow: `${theme.glow}, 0 12px 26px rgba(0,0,0,0.75)`,
-        transform: `rotate(${tiltDeg}deg)`,
+        boxShadow: `${theme.glow}, 0 20px 40px rgba(0,0,0,0.65)`,
       }}
     >
-      <PushPin color={theme.pinColor} />
       <Handle type="target" position={Position.Top} className="!opacity-0 !w-2 !h-2" />
 
-      {/* Subtle corner paper fold highlight */}
-      <div
-        className="absolute top-0 right-0 w-4 h-4 pointer-events-none rounded-tr-xl opacity-30"
-        style={{
-          background: 'linear-gradient(225deg, rgba(255,255,255,0.22) 0%, transparent 55%)',
-        }}
-      />
-
-      {/* Top row: Badge & Delete */}
-      <div className="flex items-center justify-between gap-1 mb-1.5">
+      {/* Top Header Row: Status badge pill and delete action */}
+      <div className="flex items-center justify-between gap-1.5 mb-2">
         <span
-          className="text-[9px] font-bold px-2 py-0.5 rounded uppercase tracking-wider"
-          style={{ background: theme.badgeBg, color: theme.badgeText }}
+          className="text-[9px] font-mono font-bold tracking-wider px-2 py-0.5 rounded-full flex items-center gap-1 uppercase"
+          style={{ 
+            background: theme.badgeBg, 
+            color: theme.badgeText, 
+            border: `1px solid ${theme.badgeBorder}` 
+          }}
         >
-          {theme.label}
+          <span className="text-[10px]">{theme.icon}</span>
+          <span>{theme.label}</span>
         </span>
+
         <button
           onClick={(e) => {
             e.stopPropagation()
             if (onDelete) onDelete(item.id)
           }}
-          className="opacity-40 group-hover:opacity-100 text-[10px] font-bold text-rose-400 hover:text-rose-200 px-1 transition-opacity"
-          title="Unpin & remove item"
+          className="opacity-0 group-hover:opacity-100 text-xs font-bold text-neutral-400 hover:text-rose-400 p-0.5 transition-opacity"
+          title="Remove item"
         >
           ✕
         </button>
       </div>
 
-      {/* Title */}
-      <h4 className={`text-[13px] leading-snug line-clamp-2 ${theme.textStyle}`}>
+      {/* Title with App Typography */}
+      <h4 className={`text-sm font-sans font-bold leading-snug line-clamp-2 ${theme.textStyle}`}>
         {item.title}
       </h4>
 
-      {/* Date and Time */}
+      {/* Date & Duration Info */}
       <div
-        className="mt-2 pt-2 flex flex-col gap-1 text-[10px]"
-        style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }}
+        className="mt-2.5 pt-2 flex flex-col gap-1 text-[10px] font-mono"
+        style={{ borderTop: '1px solid rgba(255,255,255,0.07)' }}
       >
         {hasStartTime ? (
-          <div className="flex items-center justify-between font-mono text-[10px] text-slate-200">
-            <span className="font-semibold">
+          <div className="flex items-center justify-between text-neutral-300">
+            <span className="font-semibold tracking-tight">
               {startDay.format('h:mm A')} – {endDay ? endDay.format('h:mm A') : 'TBD'}
             </span>
-            <span className="text-[9px] text-cyan-300 px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/25">
+            <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-white/5 border border-white/10 text-neutral-300">
               {durationMin}m
             </span>
           </div>
         ) : (
-          <div className="flex items-center justify-between text-amber-300/90 font-mono">
-            <span>⏳ Flexible slot</span>
-            <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/15">{durationMin}m</span>
+          <div className="flex items-center justify-between text-amber-300/90">
+            <span>⏳ Flexible Window</span>
+            <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/20">{durationMin}m</span>
           </div>
         )}
 
         {(item.completion_note || item.reschedule_reason) && (
           <div
-            className="text-[9px] text-amber-200/85 font-mono truncate"
+            className="text-[9px] text-amber-200/85 font-mono truncate bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-md mt-0.5"
             title={item.completion_note || item.reschedule_reason}
           >
-            📌 {item.completion_note || item.reschedule_reason}
+            ⚡ {item.completion_note || item.reschedule_reason}
           </div>
         )}
       </div>
 
-      {/* Action buttons */}
+      {/* Action Buttons matching Today & Week views */}
       <div
         className="mt-2.5 pt-2 flex items-center gap-1.5"
-        style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }}
+        style={{ borderTop: '1px solid rgba(255,255,255,0.07)' }}
       >
         {item.status !== 'completed' && (
           <button
@@ -238,11 +225,7 @@ function ScheduleTaskNode({ data }) {
               e.stopPropagation()
               if (onComplete) onComplete(item.id)
             }}
-            className="flex-1 py-1 rounded-lg text-[10px] font-bold transition-all text-emerald-300 hover:text-emerald-100 hover:bg-emerald-500/25"
-            style={{
-              background: 'rgba(16, 185, 129, 0.14)',
-              border: '1px solid rgba(16, 185, 129, 0.3)',
-            }}
+            className="flex-1 py-1 rounded-full text-[10px] font-medium text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 transition-all active:scale-95"
           >
             ✓ Done
           </button>
@@ -252,12 +235,8 @@ function ScheduleTaskNode({ data }) {
             e.stopPropagation()
             if (onReschedule) onReschedule(item.id)
           }}
-          className="py-1 px-2.5 rounded-lg text-[10px] font-bold text-amber-300 hover:text-amber-100 hover:bg-amber-500/20 transition-all"
-          style={{
-            background: 'rgba(245, 158, 11, 0.12)',
-            border: '1px solid rgba(245, 158, 11, 0.28)',
-          }}
-          title="Move to next open slot"
+          className="py-1 px-3 rounded-full text-[10px] font-medium text-neutral-300 bg-white/5 hover:bg-white/10 border border-white/10 transition-all active:scale-95"
+          title="Move slot"
         >
           ↻ Move
         </button>
@@ -267,12 +246,8 @@ function ScheduleTaskNode({ data }) {
               e.stopPropagation()
               onExplain(item)
             }}
-            className="py-1 px-2 rounded-lg text-[10px] font-bold text-cyan-300 hover:text-cyan-100 hover:bg-cyan-500/25 transition-all"
-            style={{
-              background: 'rgba(6, 182, 212, 0.14)',
-              border: '1px solid rgba(6, 182, 212, 0.3)',
-            }}
-            title="Explain decision"
+            className="py-1 px-2.5 rounded-full text-[10px] font-medium text-neutral-300 bg-white/5 hover:bg-white/10 border border-white/10 transition-all active:scale-95"
+            title="Reasoning"
           >
             💡
           </button>
@@ -284,46 +259,39 @@ function ScheduleTaskNode({ data }) {
   )
 }
 
-// ── Pinned Day Column Tape Header Card ────────────────────────────────────────
+// ── Frosted Day Column Header Node ─────────────────────────────────────────
 function DateBranchNode({ data }) {
   const { dateLabel, dayName, count, totalDuration, isToday, isPending } = data
   const accentColor = isToday ? '#38bdf8' : isPending ? '#c084fc' : '#fbbf24'
 
   return (
     <div
-      className="relative px-4 pt-3.5 pb-2.5 rounded-2xl w-[244px] text-center select-none cursor-grab active:cursor-grabbing overflow-visible"
+      className="relative px-4 py-3 rounded-2xl w-[256px] text-center select-none cursor-grab active:cursor-grabbing backdrop-blur-2xl"
       style={{
-        background: 'linear-gradient(145deg, rgba(22, 30, 49, 0.96), rgba(12, 17, 29, 0.97))',
-        border: `1px solid ${accentColor}55`,
-        boxShadow: `0 0 22px ${accentColor}1c, 0 8px 22px rgba(0,0,0,0.72)`,
+        background: 'linear-gradient(160deg, rgba(22, 24, 34, 0.92), rgba(12, 14, 20, 0.96))',
+        border: `1px solid ${accentColor}35`,
+        boxShadow: `0 0 20px ${accentColor}14, 0 16px 32px rgba(0,0,0,0.65)`,
       }}
     >
-      {/* Translucent top tape bar */}
-      <div
-        className="absolute top-0 left-6 right-6 h-1 rounded-b-full opacity-75"
-        style={{ background: accentColor }}
-      />
-      <PushPin color={accentColor} />
-
       <div className="flex items-center justify-center gap-1.5">
         <span className="text-xs" style={{ color: accentColor }}>
           {isPending ? '⏳' : isToday ? '✧' : '◈'}
         </span>
-        <span className="font-cinzel text-xs font-bold uppercase tracking-widest text-slate-100">
+        <span className="font-sans text-xs font-bold uppercase tracking-wider text-white">
           {dayName}
         </span>
       </div>
       <div className="mt-1 flex items-center justify-center gap-2 text-[10px] font-mono">
-        <span className="text-slate-300">{dateLabel}</span>
+        <span className="text-neutral-400">{dateLabel}</span>
         <span
           className="px-2 py-0.5 rounded-full text-[9px] font-semibold"
           style={{
-            background: `${accentColor}1a`,
+            background: `${accentColor}18`,
             color: accentColor,
-            border: `1px solid ${accentColor}38`,
+            border: `1px solid ${accentColor}30`,
           }}
         >
-          {count} {count === 1 ? 'pin' : 'pins'}
+          {count} {count === 1 ? 'task' : 'tasks'}
           {totalDuration > 0 ? ` · ${Math.round((totalDuration / 60) * 10) / 10}h` : ''}
         </span>
       </div>
@@ -365,11 +333,10 @@ function buildPinBoardLayout(
 
   const numGroups = dateKeys.length
   const colsPerRow = numGroups <= 2 ? numGroups : numGroups <= 6 ? 3 : 4
-  const cardWidth = 244
-  const zonePadX = 16
-  const colSpacingX = cardWidth + zonePadX * 2 + 28 // 304px
-  const headerHeight = 96
-  const cardSlotY = 188
+  const cardWidth = 256
+  const zonePadX = 14
+  const colSpacingX = cardWidth + zonePadX * 2 + 28 // 312px
+  const headerHeight = 76
   const rowGapY = 56
 
   let currentRowY = 0
@@ -400,13 +367,32 @@ function buildPinBoardLayout(
         totalDur += Number(i.duration_minutes || 60)
       })
 
-      const colHeight = headerHeight + sortedBranchItems.length * cardSlotY + 18
+      // Calculate each card's dynamic Y position and height so cards NEVER clip or overlap
+      let currentCardY = currentRowY + headerHeight + 16
+      const taskPositions = []
+
+      sortedBranchItems.forEach((task, taskIdx) => {
+        const taskId = `task-${task.id || `${dateKey}-${taskIdx}`}`
+        const taskY = currentCardY
+
+        // Accurate height estimate based on content lines and buffer chips
+        const hasNote = Boolean(task.completion_note || task.reschedule_reason || task.transition_reason)
+        const isLongTitle = (task.title || '').length > 22
+        const cardHeight = 178 + (hasNote ? 36 : 0) + (isLongTitle ? 20 : 0)
+
+        taskPositions.push({ taskId, taskY, task, cardHeight })
+        currentCardY += cardHeight + 24 // Guaranteed 24px vertical breathing gap between cards
+      })
+
+      const colHeight = sortedBranchItems.length > 0
+        ? (currentCardY - currentRowY + 12)
+        : (headerHeight + 28)
 
       // Background zone frame around this day's pinned column
       nodes.push({
         id: `zone-${dateKey}`,
         type: 'boardZoneNode',
-        position: { x: colX - zonePadX, y: currentRowY - 18 },
+        position: { x: colX - zonePadX, y: currentRowY - 14 },
         data: {
           width: cardWidth + zonePadX * 2,
           height: colHeight,
@@ -439,19 +425,13 @@ function buildPinBoardLayout(
         ? 'rgba(192, 132, 252, 0.55)'
         : 'rgba(251, 191, 36, 0.45)'
 
-      sortedBranchItems.forEach((task, taskIdx) => {
-        const taskId = `task-${task.id || `${dateKey}-${taskIdx}`}`
-        const taskY = currentRowY + headerHeight + taskIdx * cardSlotY
-        const tilts = [-1.0, 0.85, -0.55, 0.95]
-        const tiltDeg = tilts[taskIdx % tilts.length]
-
+      taskPositions.forEach(({ taskId, taskY, task }, taskIdx) => {
         nodes.push({
           id: taskId,
           type: 'scheduleTaskNode',
           position: { x: colX, y: taskY },
           data: {
             item: task,
-            tiltDeg,
             onComplete,
             onReschedule,
             onDelete,
@@ -470,11 +450,11 @@ function buildPinBoardLayout(
           id: `pin-thread-${sourceId}-${taskId}`,
           source: sourceId,
           target: taskId,
-          type: 'default',
+          type: 'smoothstep',
           style: {
             stroke: threadColor,
-            strokeWidth: 1.6,
-            strokeDasharray: '4 3',
+            strokeWidth: 1.5,
+            opacity: 0.65,
           },
         })
       })
@@ -639,6 +619,30 @@ function MindmapFlow({ items, loadSchedule }) {
     [items]
   )
 
+  const handleAutoAdjust = useCallback(() => {
+    const { nodes: newNodes, edges: newEdges } = buildPinBoardLayout(filteredItems, {
+      onComplete: handleComplete,
+      onReschedule: handleReschedule,
+      onDelete: handleDelete,
+      onExplain: handleExplain,
+    })
+    setNodes(newNodes)
+    setEdges(newEdges)
+    showToast('Layout auto-adjusted to grid ✓')
+    setTimeout(() => {
+      rfInstance.current?.fitView({ padding: 0.16, maxZoom: 1.0, duration: 400 })
+    }, 60)
+  }, [
+    filteredItems,
+    handleComplete,
+    handleReschedule,
+    handleDelete,
+    handleExplain,
+    setNodes,
+    setEdges,
+    showToast,
+  ])
+
   useEffect(() => {
     const { nodes: newNodes, edges: newEdges } = buildPinBoardLayout(filteredItems, {
       onComplete: handleComplete,
@@ -668,20 +672,22 @@ function MindmapFlow({ items, loadSchedule }) {
   }, [])
 
   return (
-    <div
-      className="flex-1 w-full h-full min-h-0 relative"
-      style={{
-        background:
-          'radial-gradient(circle at 50% 25%, #111728 0%, #090c15 62%, #05070c 100%)',
-      }}
-    >
+    <div className="flex-1 w-full h-full min-h-0 relative overflow-hidden bg-transparent">
+      {/* ── Purple Gradient Atmosphere at Bottom ── */}
+      <div 
+        className="absolute -bottom-20 inset-x-0 h-96 bg-gradient-to-t from-purple-700/40 via-purple-950/25 to-transparent blur-3xl pointer-events-none z-10" 
+      />
+      <div 
+        className="absolute -bottom-28 left-1/4 right-1/4 h-72 bg-radial from-fuchsia-600/30 via-purple-600/15 to-transparent blur-3xl pointer-events-none z-10" 
+      />
+
       {/* Inline Toast Notification */}
       {toast && (
         <div
-          className={`fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl border text-xs font-mono shadow-2xl backdrop-blur-xl animate-fade-in ${
+          className={`fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full border text-xs font-mono shadow-2xl backdrop-blur-xl animate-fade-in ${
             toast.type === 'error'
               ? 'bg-rose-950/95 border-rose-500/40 text-rose-200'
-              : 'bg-[#0f172a]/95 border-cyan-500/40 text-cyan-200 shadow-[0_0_16px_rgba(56,189,248,0.25)]'
+              : 'bg-[#12141c]/95 border-purple-500/40 text-purple-200 shadow-[0_0_20px_rgba(168,85,247,0.3)]'
           }`}
         >
           {toast.msg}
@@ -689,21 +695,21 @@ function MindmapFlow({ items, loadSchedule }) {
       )}
 
       {/* Floating Pin Board Summary Badge (Top Left) */}
-      <div className="absolute top-3 left-3 sm:left-6 z-20 flex items-center gap-2 pointer-events-auto">
-        <div className="flex items-center gap-2.5 bg-[#0d121e]/90 px-3 py-1.5 rounded-xl border border-slate-800/80 backdrop-blur-xl shadow-lg">
-          <span className="text-xs font-cinzel font-bold tracking-wider text-slate-100 flex items-center gap-1.5">
-            <span>📌</span>
-            <span>Pin Board</span>
+      <div className="absolute top-4 left-4 sm:left-8 z-20 flex items-center gap-2 pointer-events-auto">
+        <div className="flex items-center gap-2.5 bg-[#12141c]/80 px-3.5 py-1.5 rounded-full border border-white/10 backdrop-blur-xl shadow-lg">
+          <span className="text-xs font-bold tracking-wide text-white flex items-center gap-1.5">
+            <span className="text-purple-300">❖</span>
+            <span>Mind Map</span>
           </span>
-          <div className="h-3 w-px bg-slate-800" />
-          <div className="flex items-center gap-1.5 text-[10px] font-mono">
-            <span className="text-cyan-300">{stats.total} pins</span>
-            <span className="text-slate-600">·</span>
-            <span className="text-emerald-400">✓ {stats.completed}</span>
+          <div className="h-3 w-px bg-white/15" />
+          <div className="flex items-center gap-2 text-[10px] font-mono">
+            <span className="text-cyan-300 font-medium">{stats.total} nodes</span>
+            <span className="text-slate-500">·</span>
+            <span className="text-emerald-400 font-medium">✓ {stats.completed}</span>
             {stats.pending > 0 && (
               <>
-                <span className="text-slate-600">·</span>
-                <span className="text-purple-300">⏳ {stats.pending}</span>
+                <span className="text-slate-500">·</span>
+                <span className="text-purple-300 font-medium">⏳ {stats.pending}</span>
               </>
             )}
           </div>
@@ -711,63 +717,72 @@ function MindmapFlow({ items, loadSchedule }) {
       </div>
 
       {/* Floating Canvas Controls (Top Right) */}
-      <div className="absolute top-3 right-3 sm:right-6 z-20 flex items-center gap-2 pointer-events-auto">
-        <div className="flex items-center bg-[#0d121e]/90 p-1 rounded-xl border border-slate-800/80 backdrop-blur-xl shadow-lg gap-1">
+      <div className="absolute top-4 right-4 sm:right-8 z-20 flex items-center gap-2 pointer-events-auto">
+        <div className="flex items-center bg-[#12141c]/80 p-1.5 rounded-full border border-white/10 backdrop-blur-xl shadow-lg gap-1.5">
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Filter pins..."
-            className="hidden sm:block w-28 bg-white/[0.04] text-xs text-slate-200 placeholder-slate-500 px-2 py-0.5 rounded-lg border border-slate-800 focus:outline-none focus:border-cyan-500/40"
+            className="hidden sm:block w-28 bg-white/[0.06] text-xs text-white placeholder-slate-400 px-3 py-1 rounded-full border border-white/10 focus:outline-none focus:border-purple-400/50"
           />
 
           <select
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            className="bg-transparent text-xs text-slate-300 font-medium px-2 py-0.5 focus:outline-none cursor-pointer"
+            className="bg-transparent text-xs text-slate-200 font-medium px-2 py-1 focus:outline-none cursor-pointer rounded-full"
           >
-            <option value="all" className="bg-[#0f1422]">All Pins ({items.length})</option>
-            <option value="today" className="bg-[#0f1422]">Today Only</option>
-            <option value="pending" className="bg-[#0f1422]">Pending</option>
-            <option value="critical" className="bg-[#0f1422]">Urgent</option>
-            <option value="completed" className="bg-[#0f1422]">Completed</option>
+            <option value="all" className="bg-[#12141c] text-white">All Pins ({items.length})</option>
+            <option value="today" className="bg-[#12141c] text-white">Today Only</option>
+            <option value="pending" className="bg-[#12141c] text-white">Pending</option>
+            <option value="critical" className="bg-[#12141c] text-white">Urgent</option>
+            <option value="completed" className="bg-[#12141c] text-white">Completed</option>
           </select>
 
-          <div className="h-3 w-px bg-slate-800" />
+          <div className="h-3 w-px bg-white/15" />
 
           <button
             onClick={() => rfInstance.current?.zoomIn({ duration: 250 })}
-            className="w-6 h-6 rounded-lg text-xs text-slate-400 hover:text-white hover:bg-white/5 flex items-center justify-center transition-all"
+            className="w-7 h-7 rounded-full text-xs text-slate-300 hover:text-white hover:bg-white/10 flex items-center justify-center transition-all"
             title="Zoom In"
           >
             +
           </button>
           <button
             onClick={() => rfInstance.current?.zoomOut({ duration: 250 })}
-            className="w-6 h-6 rounded-lg text-xs text-slate-400 hover:text-white hover:bg-white/5 flex items-center justify-center transition-all"
+            className="w-7 h-7 rounded-full text-xs text-slate-300 hover:text-white hover:bg-white/10 flex items-center justify-center transition-all"
             title="Zoom Out"
           >
             −
           </button>
           <button
             onClick={() => rfInstance.current?.fitView({ padding: 0.16, maxZoom: 1.0, duration: 350 })}
-            className="px-2 py-0.5 rounded-lg text-xs text-slate-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/5 transition-all flex items-center gap-1"
+            className="px-3 py-1 rounded-full text-xs text-slate-200 hover:text-white bg-white/5 hover:bg-white/15 border border-white/10 transition-all flex items-center gap-1 font-medium"
             title="Reset zoom & fit board"
           >
             <span>⛶</span>
             <span className="hidden sm:inline">Fit</span>
           </button>
 
+          <button
+            onClick={handleAutoAdjust}
+            className="px-3 py-1 rounded-full text-xs text-purple-200 hover:text-white bg-purple-600/20 hover:bg-purple-600/35 border border-purple-500/30 transition-all flex items-center gap-1 font-medium active:scale-95 shadow-xs"
+            title="Auto adjust and reset layout back to organized grid"
+          >
+            <span>✨</span>
+            <span>Auto adjust</span>
+          </button>
+
           {items.length > 0 && (
             <>
-              <div className="h-3 w-px bg-slate-800" />
+              <div className="h-3 w-px bg-white/15" />
               <button
                 onClick={handleClearAllPins}
-                className="px-2 py-0.5 rounded-lg text-xs font-medium text-rose-300 hover:text-rose-100 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 transition-all flex items-center gap-1"
+                className="px-3 py-1 rounded-full text-xs font-medium text-rose-300 hover:text-rose-100 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 transition-all flex items-center gap-1"
                 title="Remove all pins from the Mind Map"
               >
                 <span>🗑️</span>
-                <span className="hidden sm:inline">Clear Pins</span>
+                <span className="hidden sm:inline">Clear</span>
               </button>
             </>
           )}
@@ -776,21 +791,21 @@ function MindmapFlow({ items, loadSchedule }) {
 
       {/* Floating Color Pin Legend (Bottom Left) */}
       {items.length > 0 && (
-        <div className="hidden sm:flex absolute bottom-3 left-6 z-20 items-center gap-3 bg-[#0d121e]/85 px-3 py-1.5 rounded-xl border border-slate-800/80 backdrop-blur-xl text-[10px] font-mono text-slate-400 pointer-events-auto">
+        <div className="hidden sm:flex absolute bottom-5 left-8 z-20 items-center gap-3.5 bg-[#12141c]/80 px-4 py-2 rounded-full border border-white/10 backdrop-blur-xl text-[10px] font-mono text-slate-300 pointer-events-auto shadow-xl">
           <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-slate-100 shadow-[0_0_6px_#f8fafc]" />
+            <span className="w-2 h-2 rounded-full bg-slate-100 shadow-[0_0_8px_#f8fafc]" />
             Anchor
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_6px_#fbbf24]" />
+            <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24]" />
             Priority
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-sky-400 shadow-[0_0_6px_#38bdf8]" />
+            <span className="w-2 h-2 rounded-full bg-cyan-400 shadow-[0_0_8px_#38bdf8]" />
             Fluid
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
+            <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
             Done
           </span>
         </div>
@@ -799,17 +814,20 @@ function MindmapFlow({ items, loadSchedule }) {
       {/* Empty State */}
       {filteredItems.length === 0 && (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-          <div className="pointer-events-auto rounded-2xl p-6 bg-[#0e1320]/90 border border-slate-700/40 backdrop-blur-xl shadow-2xl text-center max-w-xs">
-            <div className="text-2xl mb-2">📌</div>
-            <h3 className="text-sm font-bold text-slate-100">Pin Board is Empty</h3>
-            <p className="text-xs text-slate-400 mt-1">
-              Add tasks or upload a timetable in Chrona AI to pin them onto your board.
+          <div className="pointer-events-auto rounded-3xl p-7 bg-[#141622]/90 border border-white/10 backdrop-blur-2xl shadow-2xl text-center max-w-sm">
+            <div className="w-12 h-12 mx-auto rounded-full bg-purple-500/10 border border-purple-500/25 flex items-center justify-center text-xl text-purple-300 shadow-[0_0_20px_rgba(168,85,247,0.25)] mb-3">
+              🗺️
+            </div>
+            <h3 className="text-base font-bold text-white tracking-tight">Mind Map is Empty</h3>
+            <p className="text-xs text-neutral-400 mt-1.5 leading-relaxed">
+              Add tasks or chat with Chrona AI to visualize your week's schedule nodes here.
             </p>
             <a
               href="/chat"
-              className="inline-block mt-3 text-xs font-semibold px-3.5 py-1.5 rounded-xl text-white bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 shadow-sm"
+              className="inline-flex items-center gap-1.5 mt-4 text-xs font-semibold px-4 py-2 rounded-full text-white bg-purple-600/30 hover:bg-purple-600/45 border border-purple-500/40 shadow-sm transition-all active:scale-95"
             >
-              + Open Chrona AI
+              <span>+</span>
+              <span>Open Chrona AI</span>
             </a>
           </div>
         </div>
@@ -833,37 +851,36 @@ function MindmapFlow({ items, loadSchedule }) {
           maxZoom={2.0}
           proOptions={{ hideAttribution: true }}
         >
-          <Background color="rgba(148, 163, 184, 0.14)" gap={24} size={1.4} variant="dots" />
+          <Background color="rgba(192, 132, 252, 0.16)" gap={24} size={1.4} variant="dots" />
         </ReactFlow>
       </div>
 
       {/* Explanation Modal */}
       {explainData && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-fade-in">
           <div
-            className="border border-white/10 rounded-2xl p-5 max-w-md w-full shadow-2xl relative"
-            style={{ background: '#14161b' }}
+            className="border border-white/15 rounded-3xl p-6 max-w-md w-full shadow-2xl relative bg-[#141624]/90 backdrop-blur-2xl"
           >
             <button
               onClick={() => setExplainData(null)}
-              className="absolute top-3.5 right-3.5 text-slate-400 hover:text-white text-base"
+              className="absolute top-4 right-4 text-slate-400 hover:text-white text-base transition-colors"
             >
               ✕
             </button>
-            <div className="flex items-center gap-2 mb-2 text-cyan-400">
+            <div className="flex items-center gap-2 mb-2 text-purple-400">
               <span className="text-lg">💡</span>
-              <h3 className="font-bold text-sm tracking-wide uppercase">Chrona Decision Reasoning</h3>
+              <h3 className="font-bold text-xs tracking-wider uppercase font-mono">Chrona Decision Reasoning</h3>
             </div>
             <h4 className="text-base font-semibold text-white mb-2">{explainData.item?.title}</h4>
-            <p className="text-xs text-slate-300 leading-relaxed mb-3 whitespace-pre-wrap">
+            <p className="text-xs text-slate-300 leading-relaxed mb-4 whitespace-pre-wrap">
               {explainData.explanation || explainData.item?.completion_note}
             </p>
             {explainData.factors && explainData.factors.length > 0 && (
-              <div className="space-y-1 mb-4">
-                <p className="text-[10px] uppercase font-bold text-slate-400">Decision Factors:</p>
+              <div className="space-y-1.5 mb-5 bg-white/[0.03] p-3 rounded-2xl border border-white/5">
+                <p className="text-[10px] uppercase font-bold text-purple-300 font-mono">Decision Factors:</p>
                 {explainData.factors.map((f, i) => (
-                  <div key={i} className="text-xs text-cyan-200/90 flex items-center gap-1.5">
-                    <span>✦</span>
+                  <div key={i} className="text-xs text-purple-100/90 flex items-center gap-2">
+                    <span className="text-purple-400 text-[10px]">✦</span>
                     <span>{f}</span>
                   </div>
                 ))}
@@ -872,7 +889,7 @@ function MindmapFlow({ items, loadSchedule }) {
             <div className="flex justify-end gap-2 pt-2 border-t border-white/10">
               <button
                 onClick={() => setExplainData(null)}
-                className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-white/10 text-white hover:bg-white/15"
+                className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white/10 text-white hover:bg-white/20 transition-all"
               >
                 Close
               </button>
