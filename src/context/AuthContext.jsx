@@ -6,10 +6,33 @@ const AuthContext = createContext(null)
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(() => getAuthUser())
   const [token, setToken] = useState(() => getAuthToken())
-  const [loading, setLoading] = useState(Boolean(getAuthToken()))
+  const [loading, setLoading] = useState(
+    Boolean(getAuthToken()) || (typeof window !== 'undefined' && window.location.hash.includes('access_token='))
+  )
   const [activeTimerTask, setActiveTimerTask] = useState(null)
 
   const refreshProfile = useCallback(async () => {
+    // 1. Handle OAuth callback fragment (#access_token=...&refresh_token=...)
+    if (typeof window !== 'undefined' && window.location.hash.includes('access_token=')) {
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+      const accessToken = hashParams.get('access_token')
+      const refreshToken = hashParams.get('refresh_token') || ''
+      if (accessToken) {
+        try {
+          const res = await api.oauthExchangeSession(accessToken, refreshToken)
+          if (res?.access_token && res?.user) {
+            setToken(res.access_token)
+            setUser(res.user)
+          }
+          window.history.replaceState(null, '', window.location.pathname + window.location.search)
+          setLoading(false)
+          return
+        } catch {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search)
+        }
+      }
+    }
+
     if (!getAuthToken()) {
       setLoading(false)
       return
@@ -47,6 +70,22 @@ export function AuthProvider({ children }) {
     return res
   }
 
+  const guestLogin = async (displayName = '') => {
+    const res = await api.guestLogin(displayName)
+    setToken(res.access_token)
+    setUser(res.user)
+    return res
+  }
+
+  const startOAuth = async (provider) => {
+    const res = await api.oauthUrl(provider, window.location.origin)
+    if (res?.url) {
+      window.location.href = res.url
+      return res
+    }
+    throw new Error(res?.detail || `Could not start ${provider} login`)
+  }
+
   const logout = async () => {
     await api.logout()
     setToken('')
@@ -62,6 +101,8 @@ export function AuthProvider({ children }) {
         isAuthenticated: Boolean(token && user?.id),
         login,
         signup,
+        guestLogin,
+        startOAuth,
         logout,
         refreshProfile,
         activeTimerTask,

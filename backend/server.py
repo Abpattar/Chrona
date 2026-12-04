@@ -39,7 +39,7 @@ import traceback
 import requests
 from fastapi import FastAPI, HTTPException, Request, Depends, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, RedirectResponse
 from datetime import datetime, timedelta, timezone, date
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
@@ -664,6 +664,15 @@ class AuthLoginRequest(BaseModel):
 class AuthRefreshRequest(BaseModel):
     refresh_token: str
 
+class OAuthSessionRequest(BaseModel):
+    access_token: str
+    refresh_token: Optional[str] = ""
+    timezone: Optional[str] = "Asia/Kolkata"
+
+class GuestLoginRequest(BaseModel):
+    display_name: Optional[str] = ""
+    timezone: Optional[str] = "Asia/Kolkata"
+
 class UserProfileUpdateRequest(BaseModel):
     full_name: Optional[str] = None
     timezone: Optional[str] = None
@@ -681,6 +690,11 @@ from auth import (
     signup_user,
     login_user,
     refresh_user_token,
+    get_auth_providers_status,
+    build_oauth_authorize_url,
+    handle_oauth_callback,
+    exchange_oauth_session,
+    guest_instant_login,
     resolve_user_from_request,
     get_or_create_user_meta,
     update_user_meta,
@@ -2811,6 +2825,29 @@ async def auth_refresh(body: AuthRefreshRequest):
 @app.post("/api/auth/logout")
 async def auth_logout():
     return {"success": True}
+
+@app.get("/api/auth/providers")
+async def auth_providers():
+    return get_auth_providers_status()
+
+@app.get("/api/auth/oauth/url")
+async def auth_oauth_url(provider: str, request: Request, redirect_to: str = ""):
+    backend_base = f"{request.url.scheme}://{request.headers.get('host', 'localhost:8000')}"
+    return build_oauth_authorize_url(provider, redirect_to or str(request.base_url).rstrip("/"), backend_base)
+
+@app.get("/api/auth/oauth/callback")
+async def auth_oauth_callback(provider: str, code: str, state: str, request: Request):
+    backend_base = f"{request.url.scheme}://{request.headers.get('host', 'localhost:8000')}"
+    target = handle_oauth_callback(provider, code, state, backend_base)
+    return RedirectResponse(url=target)
+
+@app.post("/api/auth/oauth/session")
+async def auth_oauth_session(body: OAuthSessionRequest):
+    return exchange_oauth_session(body.access_token, body.refresh_token or "", body.timezone or "Asia/Kolkata")
+
+@app.post("/api/auth/guest")
+async def auth_guest(body: GuestLoginRequest):
+    return guest_instant_login(body.display_name or "", body.timezone or "Asia/Kolkata")
 
 @app.get("/api/auth/me")
 async def auth_me(user_id: str = Depends(require_auth_user)):

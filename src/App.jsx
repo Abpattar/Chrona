@@ -150,11 +150,19 @@ function ChronaShell() {
 
                 <button
                   onClick={logout}
-                  title={`Signed in as ${user?.email || 'User'} — Click to sign out`}
-                  className="px-3 py-1 rounded-full bg-[#1b1916]/85 hover:bg-rose-950/60 border border-white/10 hover:border-rose-400/40 text-[10px] sm:text-[11px] font-mono text-neutral-200 hover:text-rose-200 transition-all backdrop-blur-xl flex items-center gap-1.5"
+                  title={`Signed in as ${user?.full_name || user?.email || 'User'}${user?.oauth_provider ? ` (${user.oauth_provider})` : ''} — Click to sign out`}
+                  className="pl-1.5 pr-3 py-1 rounded-full bg-[#1b1916]/85 hover:bg-rose-950/60 border border-white/10 hover:border-rose-400/40 text-[10px] sm:text-[11px] font-mono text-neutral-200 hover:text-rose-200 transition-all backdrop-blur-xl flex items-center gap-1.5"
                 >
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
-                  <span>{(user?.full_name || user?.email || 'Account').split('@')[0].slice(0, 12)} · Out</span>
+                  {user?.avatar_url ? (
+                    <img
+                      src={user.avatar_url}
+                      alt={user?.full_name || 'Avatar'}
+                      className="w-4 h-4 rounded-full object-cover border border-white/25"
+                    />
+                  ) : (
+                    <span className="w-1.5 h-1.5 ml-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
+                  )}
+                  <span>{(user?.full_name || user?.email || 'Account').split('@')[0].slice(0, 14)} · Out</span>
                 </button>
 
                 {notifOpen && (

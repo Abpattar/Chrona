@@ -373,3 +373,43 @@ class TestChronaV4Acceptance:
         assert res["otp_sent"] is False
         assert res["status"] == "unconfigured"
         assert res["error"]
+
+    def test_06_social_providers_guest_and_auto_name(self):
+        """Verify /api/auth/providers, 1-click guest signup, OAuth metadata extraction, and email name inference."""
+        from backend.auth import extract_oauth_profile, derive_name_from_email
+
+        assert derive_name_from_email("alex.rivera24@gmail.com") == "Alex Rivera"
+        prof = extract_oauth_profile({
+            "email": "octocat@github.com",
+            "user_metadata": {"name": "The Octocat", "avatar_url": "https://avatars.githubusercontent.com/u/583231"},
+            "app_metadata": {"provider": "github"},
+        })
+        assert prof["full_name"] == "The Octocat"
+        assert prof["avatar_url"].startswith("https://avatars.githubusercontent.com/")
+        assert prof["oauth_provider"] == "github"
+
+        client = TestClient(app)
+        p_res = client.get("/api/auth/providers")
+        assert p_res.status_code == 200
+        p_data = p_res.json()
+        ids = {p["id"] for p in p_data["providers"]}
+        assert {"google", "github", "facebook"}.issubset(ids)
+        assert p_data["guest_enabled"] is True
+
+        # 1-Click Instant Guest Workspace
+        g_uid = None
+        try:
+            g_res = client.post("/api/auth/guest", json={"display_name": "", "timezone": "Asia/Kolkata"})
+            assert g_res.status_code == 200, g_res.text
+            gd = g_res.json()
+            assert gd["access_token"]
+            g_uid = gd["user"]["id"]
+            assert gd["user"]["is_guest"] is True
+            assert gd["user"]["full_name"].startswith("Chrona Guest")
+
+            me_res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {gd['access_token']}"})
+            assert me_res.status_code == 200
+            assert me_res.json()["user"]["id"] == g_uid
+        finally:
+            if g_uid:
+                _cleanup_supabase_user(g_uid)

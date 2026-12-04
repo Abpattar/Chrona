@@ -908,6 +908,9 @@ export async function getUserMeta(supabase, userId) {
   const defaults = {
     user_id: userId,
     full_name: '',
+    avatar_url: '',
+    oauth_provider: '',
+    is_guest: false,
     phone_number: null,
     phone_verified: false,
     whatsapp_opt_in: true,
@@ -926,11 +929,16 @@ export async function getUserMeta(supabase, userId) {
     if (error || !data?.user) return defaults
     const u = data.user
     const m = u.user_metadata || {}
+    const extracted = extractOAuthProfile(u)
     return {
       ...defaults,
       ...m,
       user_id: u.id,
       email: u.email,
+      full_name: m.full_name || extracted.full_name || defaults.full_name,
+      avatar_url: m.avatar_url || extracted.avatar_url || '',
+      oauth_provider: m.oauth_provider || extracted.oauth_provider || '',
+      is_guest: Boolean(m.is_guest),
       ics_feed_token: m.ics_feed_token || defaults.ics_feed_token,
       integrations: m.integrations || {},
       notification_logs: Array.isArray(m.notification_logs) ? m.notification_logs : [],
@@ -938,6 +946,48 @@ export async function getUserMeta(supabase, userId) {
   } catch {
     return defaults
   }
+}
+
+export function deriveNameFromEmail(email = '') {
+  const local = String(email || '').split('@')[0].trim()
+  if (!local) return ''
+  let cleaned = local.replace(/[0-9._-]+/g, ' ').trim()
+  if (!cleaned) cleaned = local.replace(/[._-]+/g, ' ').trim()
+  return cleaned
+    .split(/\s+/)
+    .slice(0, 4)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(' ')
+}
+
+export function extractOAuthProfile(userObj = {}) {
+  const meta = userObj.user_metadata || {}
+  const identities = Array.isArray(userObj.identities) ? userObj.identities : []
+  const firstId = identities[0] || {}
+  const idData = firstId.identity_data || {}
+  const email = String(userObj.email || meta.email || idData.email || '').trim().toLowerCase()
+  const combinedGivenFamily = [meta.given_name || idData.given_name, meta.family_name || idData.family_name]
+    .filter(Boolean)
+    .join(' ')
+    .trim()
+  const fullName = String(
+    meta.full_name ||
+      meta.name ||
+      idData.full_name ||
+      idData.name ||
+      combinedGivenFamily ||
+      meta.user_name ||
+      idData.user_name ||
+      meta.preferred_username ||
+      idData.preferred_username ||
+      deriveNameFromEmail(email)
+  ).trim()
+  const avatarUrl = String(
+    meta.avatar_url || meta.picture || idData.avatar_url || idData.picture || ''
+  ).trim()
+  const appMeta = userObj.app_metadata || {}
+  const provider = String(meta.oauth_provider || appMeta.provider || firstId.provider || '').trim()
+  return { email, full_name: fullName, avatar_url: avatarUrl, oauth_provider: provider }
 }
 
 export async function updateUserMeta(supabase, userId, patch) {

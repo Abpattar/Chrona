@@ -83,6 +83,9 @@ def init_local_db() -> None:
                     user_id TEXT PRIMARY KEY,
                     email TEXT,
                     full_name TEXT DEFAULT '',
+                    avatar_url TEXT DEFAULT '',
+                    oauth_provider TEXT DEFAULT '',
+                    is_guest INTEGER DEFAULT 0,
                     phone_number TEXT,
                     phone_verified INTEGER DEFAULT 0,
                     whatsapp_opt_in INTEGER DEFAULT 1,
@@ -198,6 +201,15 @@ def init_local_db() -> None:
                 );
                 """
             )
+            for col, col_def in (
+                ("avatar_url", "TEXT DEFAULT ''"),
+                ("oauth_provider", "TEXT DEFAULT ''"),
+                ("is_guest", "INTEGER DEFAULT 0"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE user_accounts_meta ADD COLUMN {col} {col_def}")
+                except sqlite3.OperationalError:
+                    pass
             conn.commit()
         finally:
             conn.close()
@@ -279,6 +291,7 @@ def get_or_create_user_meta(user_id: str, email: str = "", full_name: str = "", 
                 d["phone_verified"] = bool(d.get("phone_verified"))
                 d["whatsapp_opt_in"] = bool(d.get("whatsapp_opt_in"))
                 d["sms_opt_in"] = bool(d.get("sms_opt_in"))
+                d["is_guest"] = bool(d.get("is_guest"))
                 return d
             now = _utc_iso()
             token = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
@@ -296,17 +309,30 @@ def get_or_create_user_meta(user_id: str, email: str = "", full_name: str = "", 
             conn.close()
 
 
+def _ensure_meta_columns(conn: sqlite3.Connection) -> None:
+    for col, col_def in (
+        ("avatar_url", "TEXT DEFAULT ''"),
+        ("oauth_provider", "TEXT DEFAULT ''"),
+        ("is_guest", "INTEGER DEFAULT 0"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE user_accounts_meta ADD COLUMN {col} {col_def}")
+        except sqlite3.OperationalError:
+            pass
+
+
 def update_user_meta(user_id: str, updates: dict) -> dict:
     meta = get_or_create_user_meta(user_id)
     allowed = {
-        "email", "full_name", "phone_number", "phone_verified",
+        "email", "full_name", "avatar_url", "oauth_provider", "is_guest",
+        "phone_number", "phone_verified",
         "whatsapp_opt_in", "sms_opt_in", "notification_channel",
         "timezone", "wake_time", "sleep_time",
     }
     clean = {}
     for k, v in updates.items():
         if k in allowed and v is not None:
-            if k in ("phone_verified", "whatsapp_opt_in", "sms_opt_in"):
+            if k in ("phone_verified", "whatsapp_opt_in", "sms_opt_in", "is_guest"):
                 clean[k] = 1 if v else 0
             else:
                 clean[k] = v
@@ -318,6 +344,7 @@ def update_user_meta(user_id: str, updates: dict) -> dict:
     with _LOCK:
         conn = _connect()
         try:
+            _ensure_meta_columns(conn)
             conn.execute(f"UPDATE user_accounts_meta SET {sets} WHERE user_id = ?", vals)
             conn.commit()
         finally:

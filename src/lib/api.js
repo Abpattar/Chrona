@@ -188,6 +188,36 @@ export const api = {
 
   me: () => request('/api/auth/me'),
 
+  authProviders: () => request('/api/auth/providers'),
+
+  oauthUrl: (provider, redirectTo = window.location.origin) =>
+    request(`/api/auth/oauth/url?provider=${encodeURIComponent(provider)}&redirect_to=${encodeURIComponent(redirectTo)}`),
+
+  oauthExchangeSession: async (accessToken, refreshToken = '') => {
+    const res = await request('/api/auth/oauth/session', {
+      method: 'POST',
+      body: JSON.stringify({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        timezone: getClientTimezone(),
+      }),
+    })
+    setAuthSession(res)
+    return res
+  },
+
+  guestLogin: async (displayName = '') => {
+    const res = await request('/api/auth/guest', {
+      method: 'POST',
+      body: JSON.stringify({
+        display_name: displayName,
+        timezone: getClientTimezone(),
+      }),
+    })
+    setAuthSession(res)
+    return res
+  },
+
   updateMe: (data) => request('/api/auth/me', {
     method: 'PATCH',
     body: JSON.stringify(data),

@@ -1,5 +1,6 @@
 import fs from 'fs'
 import crypto from 'crypto'
+import { createClient } from '@supabase/supabase-js'
 import { IncomingForm } from 'formidable'
 import {
   setCors,
@@ -8,6 +9,8 @@ import {
   getSupabase,
   getUserMeta,
   updateUserMeta,
+  deriveNameFromEmail,
+  extractOAuthProfile,
   normalizeE164,
   getNotificationCapabilities,
   deliverExternalNotificationJS,
@@ -85,7 +88,7 @@ export default async function handler(req, res) {
       const body = await readJsonBody(req)
       const email = String(body.email || '').trim().toLowerCase()
       const password = String(body.password || '')
-      const fullName = String(body.full_name || '').trim()
+      const fullName = String(body.full_name || '').trim() || deriveNameFromEmail(email)
       if (!email || !email.includes('@')) return res.status(400).json({ detail: 'Valid email is required' })
       if (password.length < 6) return res.status(400).json({ detail: 'Password must be at least 6 characters' })
 
@@ -139,6 +142,303 @@ export default async function handler(req, res) {
 
     if (route === 'auth/logout' && req.method === 'POST') {
       return res.status(200).json({ success: true })
+    }
+
+    if (route === 'auth/providers' && req.method === 'GET') {
+      const sbUrl = String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '')
+      const sbAnon = String(process.env.SUPABASE_ANON_KEY || '').trim()
+      let ext = {}
+      if (sbUrl && sbAnon) {
+        try {
+          const r = await fetch(`${sbUrl}/auth/v1/settings`, { headers: { apikey: sbAnon } })
+          if (r.ok) ext = ((await r.json()) || {}).external || {}
+        } catch {}
+      }
+      const hasDirectGoogle = Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET)
+      const hasDirectGithub = Boolean(process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET)
+      const hasDirectFb = Boolean(process.env.FACEBOOK_APP_ID && process.env.FACEBOOK_APP_SECRET)
+      return res.status(200).json({
+        providers: [
+          { id: 'google', label: 'Google', enabled: Boolean(ext.google || hasDirectGoogle), mode: hasDirectGoogle ? 'direct_oauth' : (ext.google ? 'supabase' : 'unconfigured') },
+          { id: 'github', label: 'GitHub', enabled: Boolean(ext.github || hasDirectGithub), mode: hasDirectGithub ? 'direct_oauth' : (ext.github ? 'supabase' : 'unconfigured') },
+          { id: 'facebook', label: 'Facebook', enabled: Boolean(ext.facebook || hasDirectFb), mode: hasDirectFb ? 'direct_oauth' : (ext.facebook ? 'supabase' : 'unconfigured') },
+          { id: 'discord', label: 'Discord', enabled: Boolean(ext.discord), mode: ext.discord ? 'supabase' : 'unconfigured' },
+        ],
+        guest_enabled: true,
+        email_password_enabled: true,
+        supabase_callback_url: sbUrl ? `${sbUrl}/auth/v1/callback` : '',
+      })
+    }
+
+    if (route === 'auth/oauth/url' && req.method === 'GET') {
+      const prov = String(req.query?.provider || '').trim().toLowerCase()
+      const redirectTo = String(req.query?.redirect_to || `https://${req.headers.host || 'localhost'}`).trim()
+      if (!['google', 'github', 'facebook', 'discord', 'apple'].includes(prov)) {
+        return res.status(400).json({ detail: `Unsupported OAuth provider: ${prov}` })
+      }
+      const sbUrl = String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '')
+      const sbAnon = String(process.env.SUPABASE_ANON_KEY || '').trim()
+      let ext = {}
+      if (sbUrl && sbAnon) {
+        try {
+          const r = await fetch(`${sbUrl}/auth/v1/settings`, { headers: { apikey: sbAnon } })
+          if (r.ok) ext = ((await r.json()) || {}).external || {}
+        } catch {}
+      }
+      if (ext[prov] && sbUrl) {
+        const scopesMap = {
+          google: 'email profile',
+          github: 'read:user user:email',
+          facebook: 'email public_profile',
+          discord: 'identify email',
+        }
+        const q = new URLSearchParams({
+          provider: prov,
+          redirect_to: redirectTo,
+          ...(scopesMap[prov] ? { scopes: scopesMap[prov] } : {}),
+        })
+        return res.status(200).json({ enabled: true, mode: 'supabase', url: `${sbUrl}/auth/v1/authorize?${q.toString()}` })
+      }
+
+      const hostBase = `https://${req.headers.host}`
+      const secret = process.env.CHRONA_JWT_SECRET || process.env.SUPABASE_SERVICE_KEY || 'chrona-oauth'
+      const statePayload = Buffer.from(JSON.stringify({ provider: prov, origin: redirectTo, exp: Date.now() + 600000 })).toString('base64url')
+      const sig = crypto.createHmac('sha256', secret).update(statePayload).digest('base64url')
+      const state = `${statePayload}.${sig}`
+      const callbackUri = `${hostBase}/api/auth/oauth/callback?provider=${prov}`
+
+      if (prov === 'google' && process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+        const q = new URLSearchParams({
+          client_id: process.env.GOOGLE_CLIENT_ID,
+          redirect_uri: callbackUri,
+          response_type: 'code',
+          scope: 'openid email profile',
+          access_type: 'offline',
+          prompt: 'select_account',
+          state,
+        })
+        return res.status(200).json({ enabled: true, mode: 'direct_oauth', url: `https://accounts.google.com/o/oauth2/v2/auth?${q.toString()}` })
+      }
+      if (prov === 'github' && process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET) {
+        const q = new URLSearchParams({
+          client_id: process.env.GITHUB_CLIENT_ID,
+          redirect_uri: callbackUri,
+          scope: 'read:user user:email',
+          state,
+        })
+        return res.status(200).json({ enabled: true, mode: 'direct_oauth', url: `https://github.com/login/oauth/authorize?${q.toString()}` })
+      }
+      if (prov === 'facebook' && process.env.FACEBOOK_APP_ID && process.env.FACEBOOK_APP_SECRET) {
+        const q = new URLSearchParams({
+          client_id: process.env.FACEBOOK_APP_ID,
+          redirect_uri: callbackUri,
+          scope: 'email,public_profile',
+          state,
+        })
+        return res.status(200).json({ enabled: true, mode: 'direct_oauth', url: `https://www.facebook.com/v19.0/dialog/oauth?${q.toString()}` })
+      }
+
+      const cb = sbUrl ? `${sbUrl}/auth/v1/callback` : callbackUri
+      return res.status(400).json({
+        enabled: false,
+        supabase_callback_url: cb,
+        detail: `${prov.charAt(0).toUpperCase() + prov.slice(1)} login needs to be toggled on in Supabase Auth → Providers (Callback URL: ${cb}) or configured via OAuth env keys. Use 1-Click Instant Guest or Email signup right below!`,
+      })
+    }
+
+    if (route === 'auth/oauth/callback' && req.method === 'GET') {
+      const code = String(req.query?.code || '')
+      const state = String(req.query?.state || '')
+      const [payloadB64, sig] = state.split('.')
+      const secret = process.env.CHRONA_JWT_SECRET || process.env.SUPABASE_SERVICE_KEY || 'chrona-oauth'
+      const expectedSig = crypto.createHmac('sha256', secret).update(payloadB64 || '').digest('base64url')
+      if (!payloadB64 || sig !== expectedSig) {
+        return res.status(400).json({ detail: 'Invalid OAuth state signature' })
+      }
+      const parsedState = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
+      if (Date.now() > (parsedState.exp || 0)) {
+        return res.status(400).json({ detail: 'OAuth state expired' })
+      }
+      const prov = String(req.query?.provider || parsedState.provider || '').toLowerCase()
+      const origin = parsedState.origin || `https://${req.headers.host}`
+      const callbackUri = `https://${req.headers.host}/api/auth/oauth/callback?provider=${prov}`
+
+      let email = ''
+      let fullName = ''
+      let avatarUrl = ''
+
+      if (prov === 'google') {
+        const tr = await (await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            code,
+            client_id: process.env.GOOGLE_CLIENT_ID || '',
+            client_secret: process.env.GOOGLE_CLIENT_SECRET || '',
+            redirect_uri: callbackUri,
+            grant_type: 'authorization_code',
+          }),
+        })).json()
+        if (!tr.access_token) return res.status(400).json({ detail: tr.error_description || 'Google OAuth exchange failed' })
+        const info = await (await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${tr.access_token}` },
+        })).json()
+        email = String(info.email || '').trim().toLowerCase()
+        fullName = String(info.name || '').trim()
+        avatarUrl = String(info.picture || '').trim()
+      } else if (prov === 'github') {
+        const tr = await (await fetch('https://github.com/login/oauth/access_token', {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code,
+            client_id: process.env.GITHUB_CLIENT_ID || '',
+            client_secret: process.env.GITHUB_CLIENT_SECRET || '',
+            redirect_uri: callbackUri,
+          }),
+        })).json()
+        if (!tr.access_token) return res.status(400).json({ detail: tr.error_description || 'GitHub OAuth exchange failed' })
+        const ghHeaders = { Authorization: `Bearer ${tr.access_token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'Chrona-App' }
+        const uinfo = await (await fetch('https://api.github.com/user', { headers: ghHeaders })).json()
+        fullName = String(uinfo.name || uinfo.login || '').trim()
+        avatarUrl = String(uinfo.avatar_url || '').trim()
+        email = String(uinfo.email || '').trim().toLowerCase()
+        if (!email) {
+          const emails = await (await fetch('https://api.github.com/user/emails', { headers: ghHeaders })).json()
+          if (Array.isArray(emails)) {
+            const prim = emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified)
+            if (prim?.email) email = String(prim.email).trim().toLowerCase()
+          }
+        }
+      } else if (prov === 'facebook') {
+        const tr = await (await fetch(
+          `https://graph.facebook.com/v19.0/oauth/access_token?${new URLSearchParams({
+            client_id: process.env.FACEBOOK_APP_ID || '',
+            client_secret: process.env.FACEBOOK_APP_SECRET || '',
+            redirect_uri: callbackUri,
+            code,
+          })}`
+        )).json()
+        if (!tr.access_token) return res.status(400).json({ detail: 'Facebook OAuth exchange failed' })
+        const info = await (await fetch(
+          `https://graph.facebook.com/me?${new URLSearchParams({ fields: 'id,name,email,picture.type(large)', access_token: tr.access_token })}`
+        )).json()
+        email = String(info.email || `fb_${info.id}@facebook.chrona.app`).trim().toLowerCase()
+        fullName = String(info.name || '').trim()
+        avatarUrl = String(info.picture?.data?.url || '').trim()
+      }
+
+      if (!email) return res.status(400).json({ detail: `No verified email returned by ${prov}` })
+      const resolvedName = fullName || deriveNameFromEmail(email)
+
+      let linkRes = await supabase.auth.admin.generateLink({ type: 'magiclink', email })
+      if (linkRes.error || !linkRes.data?.user) {
+        await supabase.auth.admin.createUser({
+          email,
+          email_confirm: true,
+          user_metadata: {
+            full_name: resolvedName,
+            avatar_url: avatarUrl,
+            oauth_provider: prov,
+            timezone: 'Asia/Kolkata',
+            wake_time: '07:30',
+            sleep_time: '23:00',
+            notification_channel: 'whatsapp',
+            ics_feed_token: crypto.randomBytes(16).toString('base64url'),
+          },
+        })
+        linkRes = await supabase.auth.admin.generateLink({ type: 'magiclink', email })
+      }
+      if (linkRes.error || !linkRes.data?.properties?.hashed_token) {
+        return res.status(500).json({ detail: linkRes.error?.message || 'Could not generate user session' })
+      }
+
+      const uid = linkRes.data.user.id
+      await updateUserMeta(supabase, uid, { full_name: resolvedName, avatar_url: avatarUrl, oauth_provider: prov })
+
+      const pubClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+      const { data: verified, error: verErr } = await pubClient.auth.verifyOtp({
+        token_hash: linkRes.data.properties.hashed_token,
+        type: 'magiclink',
+      })
+      if (verErr || !verified?.session) {
+        return res.status(500).json({ detail: verErr?.message || 'Could not verify OAuth session' })
+      }
+
+      const frag = new URLSearchParams({
+        access_token: verified.session.access_token,
+        refresh_token: verified.session.refresh_token || '',
+        provider: prov,
+      })
+      res.writeHead(302, { Location: `${origin.replace(/\/+$/, '')}/#${frag.toString()}` })
+      return res.end()
+    }
+
+    if (route === 'auth/oauth/session' && req.method === 'POST') {
+      const body = await readJsonBody(req)
+      const accessToken = String(body.access_token || '').trim()
+      const refreshToken = String(body.refresh_token || '').trim()
+      if (!accessToken) return res.status(400).json({ detail: 'access_token required' })
+
+      const { data, error } = await supabase.auth.getUser(accessToken)
+      if (error || !data?.user?.id) {
+        return res.status(401).json({ detail: error?.message || 'Invalid or expired OAuth token' })
+      }
+      const u = data.user
+      const profile = extractOAuthProfile(u)
+      const meta = await updateUserMeta(supabase, u.id, {
+        full_name: profile.full_name || undefined,
+        avatar_url: profile.avatar_url || undefined,
+        oauth_provider: profile.oauth_provider || undefined,
+        timezone: body.timezone || undefined,
+      })
+      return res.status(200).json({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        token_type: 'bearer',
+        user: { id: u.id, email: u.email, ...meta },
+      })
+    }
+
+    if (route === 'auth/guest' && req.method === 'POST') {
+      const body = await readJsonBody(req)
+      const cleanName = String(body.display_name || '').trim() || `Chrona Guest ${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+      const guestEmail = `guest.${crypto.randomBytes(6).toString('hex')}@guest.chrona.app`
+      const guestPw = crypto.randomBytes(12).toString('hex') + 'Ch!9'
+      const { data: created, error: createErr } = await supabase.auth.admin.createUser({
+        email: guestEmail,
+        password: guestPw,
+        email_confirm: true,
+        user_metadata: {
+          full_name: cleanName,
+          is_guest: true,
+          oauth_provider: 'guest',
+          timezone: body.timezone || 'Asia/Kolkata',
+          wake_time: '07:30',
+          sleep_time: '23:00',
+          notification_channel: 'whatsapp',
+          ics_feed_token: crypto.randomBytes(16).toString('base64url'),
+        },
+      })
+      if (createErr || !created?.user?.id) {
+        return res.status(400).json({ detail: createErr?.message || 'Could not create guest workspace' })
+      }
+      const pubClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+      const { data: sess, error: loginErr } = await pubClient.auth.signInWithPassword({ email: guestEmail, password: guestPw })
+      if (loginErr || !sess?.session) {
+        return res.status(400).json({ detail: loginErr?.message || 'Guest session sign-in failed' })
+      }
+      const meta = await getUserMeta(supabase, created.user.id)
+      return res.status(200).json({
+        access_token: sess.session.access_token,
+        refresh_token: sess.session.refresh_token,
+        token_type: 'bearer',
+        user: { id: created.user.id, email: guestEmail, ...meta },
+      })
     }
 
     if (route === 'auth/me') {
