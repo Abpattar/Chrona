@@ -939,6 +939,8 @@ def calculate_recovery_buffer_minutes(preceding_task: dict, succeeding_task: dic
         if buf < 35 or (s_type in ["social", "task", "meal", ""] and buf > 35 and "travel" not in (reason or "").lower()):
             buf = 35
             reason = reason or "35-minute cognitive decompression break after stressful exam."
+    elif is_study and s_type in ["social", "task", "meal", ""] and buf > 30:
+        buf = 30
 
     if reason:
         if isinstance(succeeding_task, dict):
@@ -2871,6 +2873,83 @@ async def auth_me_update(body: UserProfileUpdateRequest, user_id: str = Depends(
         await cache_del(f"chrona:profile:{user_id}")
     return {"success": True, "user": {"id": user_id, **meta}}
 
+
+@app.get("/api/auth/stats")
+async def auth_user_stats(user_id: str = Depends(require_auth_user)):
+    """Compute real live user productivity status from schedule_items and repair_logs."""
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled", "order": "start_time.asc"})
+    items = resp.json() if resp.status_code == 200 and isinstance(resp.json(), list) else []
+    now_utc = datetime.now(timezone.utc)
+
+    total_tasks = len(items)
+    completed_items = [it for it in items if it.get("status") == "completed"]
+    missed_items = []
+    upcoming_items = []
+    for it in items:
+        st = it.get("status")
+        if st == "completed":
+            continue
+        if st == "skipped":
+            missed_items.append(it)
+            continue
+        end_dt = _parse_dt(it.get("end_time"))
+        if st == "scheduled" and end_dt and end_dt.astimezone(timezone.utc) < now_utc - timedelta(minutes=5):
+            missed_items.append(it)
+        else:
+            upcoming_items.append(it)
+
+    rescheduled_items = [it for it in items if it.get("auto_rescheduled")]
+    rescheduled_completed = [it for it in rescheduled_items if it.get("status") == "completed"]
+    repair_logs = list_repair_logs(user_id, limit=10)
+    rescheduled_count = max(len(rescheduled_items), len(repair_logs))
+
+    resolved_den = len(completed_items) + len(missed_items)
+    productivity_score = 0
+    status_label = "Fresh Workspace"
+    insight = "Ask Chrona AI in Chat to add your day or routines — your status updates automatically as you complete and adapt tasks."
+
+    if total_tasks > 0 and resolved_den == 0:
+        status_label = "Scheduled & Ready"
+        insight = f"You have {len(upcoming_items)} scheduled task(s) queued. Complete sessions or chat with Chrona AI to rebalance anytime."
+    elif resolved_den > 0:
+        productivity_score = min(100, round((len(completed_items) / resolved_den) * 100))
+        if productivity_score >= 85:
+            status_label = "Peak Flow"
+        elif productivity_score >= 65:
+            status_label = "Highly Productive"
+        elif productivity_score >= 40:
+            status_label = "Steady Momentum"
+        else:
+            status_label = "Needs Focus Repair"
+        parts = [f"Completed {len(completed_items)} of {resolved_den} resolved task(s)"]
+        if rescheduled_completed:
+            parts.append(f"{len(rescheduled_completed)} rescheduled task(s) finished cleanly")
+        if missed_items:
+            parts.append(f"{len(missed_items)} missed/deferred — ask Chrona AI in Chat to reschedule")
+        insight = ". ".join(parts) + "."
+
+    return {
+        "total_tasks": total_tasks,
+        "completed_tasks": len(completed_items),
+        "active_tasks": len(upcoming_items),
+        "missed_tasks": len(missed_items),
+        "rescheduled_count": rescheduled_count,
+        "rescheduled_completed_count": len(rescheduled_completed),
+        "productivity_score": productivity_score,
+        "status_label": status_label,
+        "insight": insight,
+        "rescheduled_completed_tasks": [
+            {
+                "id": it.get("id"),
+                "title": it.get("title"),
+                "completed_at": it.get("actual_end") or it.get("updated_at") or it.get("end_time"),
+                "note": it.get("completion_note") or it.get("transition_reason") or "",
+            }
+            for it in rescheduled_completed[:10]
+        ],
+        "recent_reschedules": repair_logs[:8],
+    }
+
 # ---- ONBOARDING ----
 
 @app.post("/api/onboarding")
@@ -3029,6 +3108,24 @@ async def chat(request: ChatRequest, req: Request, user_id: str = Depends(get_us
 
     if inserted_tasks and not result.get("already_saved"):
         await _sync_recent_tasks_cache(user_id, request.session_id, inserted_tasks)
+
+    if not cronos_repairs and re.search(r"\b(repair|conflict|overlap|rebalance|fix\s+(?:my\s+)?(?:day|schedule)|adaptive)\b", request.message or "", re.I):
+        all_resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "eq.scheduled"})
+        all_curr = all_resp.json() if all_resp.status_code == 200 and isinstance(all_resp.json(), list) else []
+        if all_curr:
+            rep = run_cronos_day_repair(
+                user_id=user_id,
+                all_items=all_curr,
+                disruption_item=None,
+                user_tz=user_tz,
+                patch_fn=lambda tid, pdata: sb_patch("schedule_items", pdata, params={"id": f"eq.{tid}", "user_id": f"eq.{user_id}"}),
+                notify_fn=send_user_notification,
+                auto_apply=True,
+            )
+            if rep.get("repaired"):
+                cronos_repairs.append(rep)
+                if rep.get("explanation"):
+                    reschedule_notes.append(rep["explanation"])
 
     final_msg = result.get("message", "I understand. Let me help you with that.")
     if reschedule_notes:

@@ -86,7 +86,7 @@ export default async function handler(req, res) {
       tzCtx
     )
 
-    // 5b. Run Cronos Adaptive Day Repair if any newly saved fixed/external task collides with existing flexible tasks
+    // 5b. Run Cronos Adaptive Day Repair if any newly saved fixed/external task collides OR user asked to repair/rebalance in chat
     let cronosRepair = null
     for (const st of savedTasks) {
       if (st.flexibility === false || ['meeting', 'exam', 'appointment', 'class', 'family'].includes(st.task_type)) {
@@ -102,6 +102,20 @@ export default async function handler(req, res) {
           cronosRepair = rep
           break
         }
+      }
+    }
+
+    if (!cronosRepair && /\b(repair|conflict|overlap|rebalance|fix\s+(?:my\s+)?(?:day|schedule)|adaptive)\b/i.test(message)) {
+      const latestItems = await fetchRawActiveScheduleItems(supabase, userId)
+      const meta = await getUserMeta(supabase, userId)
+      const rep = await runCronosRepairJS(supabase, userId, latestItems, null, tzCtx, {
+        wakeTime: meta.wake_time || '07:30',
+        sleepTime: meta.sleep_time || '23:00',
+        autoApply: true,
+        notify: true,
+      })
+      if (rep?.repaired) {
+        cronosRepair = rep
       }
     }
 

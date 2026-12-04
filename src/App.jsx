@@ -1,11 +1,11 @@
 import { Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import Dashboard from './pages/Dashboard'
 import Chat from './pages/Chat'
 import Calendar from './pages/Calendar'
-import Integrations from './pages/Integrations'
 import Auth from './pages/Auth'
 import FocusTimerModal from './components/FocusTimerModal'
+import SettingsModal from './components/SettingsModal'
 import { AuthProvider, useAuth } from './context/AuthContext'
 import { getSkyTheme } from './lib/theme'
 import { api } from './lib/api'
@@ -16,15 +16,17 @@ const navLinks = [
   { to: '/chat', label: 'Chrona AI', icon: '✧' },
   { to: '/calendar', label: 'Mind Map', icon: '❖' },
   { to: '/week', label: 'Week Grid', icon: '▦' },
-  { to: '/integrations', label: 'Connect', icon: '⊶' },
 ]
 
 function ChronaShell() {
   const { isAuthenticated, loading, user, logout, activeTimerTask, setActiveTimerTask } = useAuth()
   const [clock, setClock] = useState(dayjs())
   const [notifOpen, setNotifOpen] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState(null) // null | 'status' | 'profile' | 'phone' | 'calendars'
   const [notifications, setNotifications] = useState([])
   const [unreadCount, setUnreadCount] = useState(0)
+  const menuRef = useRef(null)
 
   const location = useLocation()
   const isDashboard = location.pathname === '/dashboard' || location.pathname === '/'
@@ -35,6 +37,17 @@ function ChronaShell() {
   useEffect(() => {
     const timer = setInterval(() => setClock(dayjs()), 10000)
     return () => clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
+    const onDocClick = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setProfileOpen(false)
+        setNotifOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
   }, [])
 
   const fetchNotifs = useCallback(async () => {
@@ -55,6 +68,7 @@ function ChronaShell() {
 
   const handleOpenNotifs = async () => {
     const next = !notifOpen
+    setProfileOpen(false)
     setNotifOpen(next)
     if (next && unreadCount > 0) {
       try {
@@ -62,6 +76,12 @@ function ChronaShell() {
         setUnreadCount(0)
       } catch {}
     }
+  }
+
+  const openSettings = (tabId) => {
+    setProfileOpen(false)
+    setNotifOpen(false)
+    setSettingsTab(tabId)
   }
 
   const rootBgClass = !isAuthenticated
@@ -73,6 +93,12 @@ function ChronaShell() {
     : isMindmap
     ? 'bg-mindmap-canvas text-slate-100'
     : 'bg-week-canvas text-slate-100'
+
+  const initials = (user?.full_name || user?.email || 'U')
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase() || '')
+    .join('')
 
   return (
     <div
@@ -92,15 +118,15 @@ function ChronaShell() {
             </span>
           </NavLink>
 
-          {/* Clean Menu Bar Links — Centered across all authenticated views */}
+          {/* Clean 4-Tab Nav — Centered cleanly like origin/UI */}
           {isAuthenticated && (
-            <nav className="sm:absolute sm:left-1/2 sm:-translate-x-1/2 flex items-center bg-[#1e1c18]/85 p-1 rounded-full border border-white/10 shadow-inner backdrop-blur-xl z-20 overflow-x-auto max-w-[55vw] sm:max-w-none scrollbar-none">
+            <nav className="sm:absolute sm:left-1/2 sm:-translate-x-1/2 flex items-center bg-[#1e1c18]/85 p-1 rounded-full border border-white/10 shadow-inner backdrop-blur-xl z-20">
               {navLinks.map((link) => (
                 <NavLink
                   key={link.to}
                   to={link.to}
                   className={({ isActive }) =>
-                    `flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-full text-xs font-medium tracking-wide transition-all whitespace-nowrap ${
+                    `flex items-center gap-1.5 px-3 sm:px-4 py-1 sm:py-1.5 rounded-full text-xs font-medium tracking-wide transition-all whitespace-nowrap ${
                       isActive
                         ? 'bg-white/15 text-white shadow-sm border border-white/15'
                         : 'text-neutral-400 hover:text-white'
@@ -116,9 +142,9 @@ function ChronaShell() {
             </nav>
           )}
 
-          {/* Right Live Clock, Alerts & Account Pill */}
-          <div className="flex items-center gap-2 sm:gap-2.5 flex-shrink-0 z-10 relative">
-            {/* Digital Clock Style Widget */}
+          {/* Right Live Clock, Notifications & Profile Dropdown */}
+          <div ref={menuRef} className="flex items-center gap-2 sm:gap-2.5 flex-shrink-0 z-30 relative">
+            {/* Digital Clock Widget */}
             <div className="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-[#121419]/90 border border-white/10 shadow-inner backdrop-blur-xl font-mono">
               <div className="hidden xl:flex items-center gap-1.5 text-[10px] text-neutral-400 font-semibold tracking-wider uppercase">
                 <span className="text-neutral-400 text-xs">▦</span>
@@ -148,25 +174,87 @@ function ChronaShell() {
                   )}
                 </button>
 
+                {/* Profile Icon Pill Button */}
                 <button
-                  onClick={logout}
-                  title={`Signed in as ${user?.full_name || user?.email || 'User'}${user?.oauth_provider ? ` (${user.oauth_provider})` : ''} — Click to sign out`}
-                  className="pl-1.5 pr-3 py-1 rounded-full bg-[#1b1916]/85 hover:bg-rose-950/60 border border-white/10 hover:border-rose-400/40 text-[10px] sm:text-[11px] font-mono text-neutral-200 hover:text-rose-200 transition-all backdrop-blur-xl flex items-center gap-1.5"
+                  onClick={() => { setNotifOpen(false); setProfileOpen((o) => !o) }}
+                  title={user?.full_name || user?.email || 'Account'}
+                  className="pl-1 pr-2.5 py-1 rounded-full bg-[#1b1916]/90 hover:bg-[#27231e] border border-white/15 text-xs text-white transition-all backdrop-blur-xl flex items-center gap-2 shadow"
                 >
                   {user?.avatar_url ? (
                     <img
                       src={user.avatar_url}
-                      alt={user?.full_name || 'Avatar'}
-                      className="w-4 h-4 rounded-full object-cover border border-white/25"
+                      alt={user?.full_name || 'Profile'}
+                      className="w-6 h-6 rounded-full object-cover border border-amber-400/40"
                     />
                   ) : (
-                    <span className="w-1.5 h-1.5 ml-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
+                    <div className="w-6 h-6 rounded-full bg-gradient-to-br from-amber-500/30 to-orange-500/20 border border-amber-400/40 flex items-center justify-center text-[10px] font-bold text-amber-200">
+                      {initials || '◈'}
+                    </div>
                   )}
-                  <span>{(user?.full_name || user?.email || 'Account').split('@')[0].slice(0, 14)} · Out</span>
+                  <span className="hidden sm:inline text-[11px] font-medium max-w-[96px] truncate">
+                    {(user?.full_name || user?.email || 'Account').split('@')[0]}
+                  </span>
+                  <span className="text-[9px] text-neutral-400">▾</span>
                 </button>
 
+                {/* Profile Dropdown Popover */}
+                {profileOpen && (
+                  <div className="absolute right-0 top-11 w-64 rounded-[24px] p-3 bg-[#161412]/95 border border-white/15 shadow-2xl backdrop-blur-2xl z-50 space-y-1.5 text-slate-100 animate-fade-in">
+                    <div className="px-2.5 py-2 border-b border-white/10">
+                      <p className="text-xs font-semibold text-white truncate">
+                        {user?.full_name || 'Chrona Account'}
+                      </p>
+                      <p className="text-[10px] font-mono text-neutral-400 truncate">
+                        {user?.email}
+                      </p>
+                    </div>
+
+                    <button
+                      onClick={() => openSettings('status')}
+                      className="w-full px-3 py-2 rounded-2xl text-left text-xs text-neutral-200 hover:bg-white/10 hover:text-white transition-all flex items-center gap-2.5"
+                    >
+                      <span>📊</span>
+                      <span>View Status & Insights</span>
+                    </button>
+
+                    <button
+                      onClick={() => openSettings('profile')}
+                      className="w-full px-3 py-2 rounded-2xl text-left text-xs text-neutral-200 hover:bg-white/10 hover:text-white transition-all flex items-center gap-2.5"
+                    >
+                      <span>👤</span>
+                      <span>Edit Profile</span>
+                    </button>
+
+                    <button
+                      onClick={() => openSettings('phone')}
+                      className="w-full px-3 py-2 rounded-2xl text-left text-xs text-neutral-200 hover:bg-white/10 hover:text-white transition-all flex items-center gap-2.5"
+                    >
+                      <span>📱</span>
+                      <span>Phone Notifications</span>
+                    </button>
+
+                    <button
+                      onClick={() => openSettings('calendars')}
+                      className="w-full px-3 py-2 rounded-2xl text-left text-xs text-neutral-200 hover:bg-white/10 hover:text-white transition-all flex items-center gap-2.5"
+                    >
+                      <span>⚙️</span>
+                      <span>Settings & Calendars</span>
+                    </button>
+
+                    <div className="pt-1 border-t border-white/10">
+                      <button
+                        onClick={() => { setProfileOpen(false); logout() }}
+                        className="w-full px-3 py-2 rounded-2xl text-left text-xs text-rose-300 hover:bg-rose-500/15 hover:text-rose-200 transition-all flex items-center gap-2.5"
+                      >
+                        <span>↪</span>
+                        <span>Sign Out</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {notifOpen && (
-                  <div className="absolute right-0 top-11 w-80 max-h-96 overflow-y-auto rounded-2xl p-3.5 bg-[#161513]/95 border border-white/15 shadow-2xl backdrop-blur-2xl z-50 space-y-2 text-slate-100">
+                  <div className="absolute right-0 top-11 w-80 max-h-96 overflow-y-auto rounded-[24px] p-3.5 bg-[#161513]/95 border border-white/15 shadow-2xl backdrop-blur-2xl z-50 space-y-2 text-slate-100 animate-fade-in">
                     <div className="flex items-center justify-between px-1 pb-1.5 border-b border-white/10">
                       <span className="text-xs font-semibold tracking-wide text-white">Chrona Alerts</span>
                       <button onClick={() => setNotifOpen(false)} className="text-xs text-neutral-400 hover:text-white">✕</button>
@@ -214,9 +302,9 @@ function ChronaShell() {
             <Route path="/chat" element={<Chat />} />
             <Route path="/calendar" element={<Calendar initialView="mindmap" />} />
             <Route path="/week" element={<Calendar initialView="timeline" />} />
-            <Route path="/integrations" element={<Integrations />} />
 
-            {/* Redirect legacy routes */}
+            {/* Redirect legacy/removed routes */}
+            <Route path="/integrations" element={<Navigate to="/dashboard" replace />} />
             <Route path="/tasks" element={<Navigate to="/dashboard" replace />} />
             <Route path="/priority" element={<Navigate to="/dashboard" replace />} />
             <Route path="/mindmap" element={<Navigate to="/calendar" replace />} />
@@ -225,6 +313,13 @@ function ChronaShell() {
           </Routes>
         )}
       </main>
+
+      {settingsTab && (
+        <SettingsModal
+          initialTab={settingsTab}
+          onClose={() => setSettingsTab(null)}
+        />
+      )}
 
       {activeTimerTask && (
         <FocusTimerModal

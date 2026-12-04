@@ -11,6 +11,7 @@ import {
   updateUserMeta,
   deriveNameFromEmail,
   extractOAuthProfile,
+  computeUserStatsJS,
   normalizeE164,
   getNotificationCapabilities,
   deliverExternalNotificationJS,
@@ -457,6 +458,16 @@ export default async function handler(req, res) {
         const meta = await updateUserMeta(supabase, userId, allowed)
         return res.status(200).json({ success: true, user: meta })
       }
+    }
+
+    if (route === 'auth/stats' && req.method === 'GET') {
+      const userId = await resolveUserId(req, res, true)
+      if (!userId) return
+      const [items, meta] = await Promise.all([
+        fetchRawActiveScheduleItems(supabase, userId),
+        getUserMeta(supabase, userId),
+      ])
+      return res.status(200).json(computeUserStatsJS(items, meta))
     }
 
     // ── PUBLIC ICS SUBSCRIPTION FEED ─────────────────────────────────────────

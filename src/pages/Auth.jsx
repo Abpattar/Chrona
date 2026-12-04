@@ -7,7 +7,8 @@ import dayjs from 'dayjs'
 const SOCIAL_BUTTONS = [
   {
     id: 'google',
-    label: 'Google',
+    label: 'Continue with Google',
+    shortLabel: 'Google',
     icon: (
       <svg className="w-4 h-4" viewBox="0 0 24 24">
         <path fill="#EA4335" d="M12 10.2v3.9h5.5c-.24 1.25-.96 2.31-2.04 3.02l3.3 2.56c1.92-1.77 3.04-4.38 3.04-7.48 0-.72-.06-1.41-.19-2.08H12z" />
@@ -18,17 +19,9 @@ const SOCIAL_BUTTONS = [
     ),
   },
   {
-    id: 'github',
-    label: 'GitHub',
-    icon: (
-      <svg className="w-4 h-4 fill-current text-white" viewBox="0 0 24 24">
-        <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.11.78-.25.78-.55v-2.13c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.27-1.68-1.27-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.76 2.68 1.25 3.33.96.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.8 1.18 1.83 1.18 3.09 0 4.42-2.7 5.39-5.27 5.68.41.36.79 1.06.79 2.14v3.17c0 .3.21.66.79.55A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z" />
-      </svg>
-    ),
-  },
-  {
     id: 'facebook',
-    label: 'Facebook',
+    label: 'Continue with Facebook',
+    shortLabel: 'Facebook',
     icon: (
       <svg className="w-4 h-4 fill-[#1877F2]" viewBox="0 0 24 24">
         <path d="M22.68 0H1.32C.59 0 0 .59 0 1.32v21.36C0 23.41.59 24 1.32 24h11.5v-9.29H9.69v-3.62h3.13V8.41c0-3.1 1.89-4.79 4.66-4.79 1.32 0 2.46.1 2.79.14v3.24h-1.92c-1.5 0-1.79.71-1.79 1.76v2.31h3.59l-.47 3.62h-3.12V24h6.12c.73 0 1.32-.59 1.32-1.32V1.32C24 .59 23.41 0 22.68 0z" />
@@ -55,7 +48,6 @@ export default function Auth() {
       .then((res) => {
         const map = {}
         for (const p of res?.providers || []) map[p.id] = p
-        map._callback = res?.supabase_callback_url || ''
         setProviderMeta(map)
       })
       .catch(() => {})
@@ -101,34 +93,34 @@ export default function Auth() {
   }
 
   return (
-    <div className="flex-1 flex items-center justify-center p-4 relative z-10 overflow-y-auto">
-      {/* Subtle Sky Horizon Atmosphere */}
+    <div className="flex-1 flex items-center justify-center p-4 sm:p-6 relative z-10 overflow-y-auto">
+      {/* Dynamic Sky Horizon Atmosphere */}
       <div className="absolute inset-0 pointer-events-none -z-10 overflow-hidden">
-        <div className={`absolute -bottom-16 inset-x-0 h-[280px] bg-gradient-to-t ${skyTheme.horizonGlow} blur-3xl opacity-75 animate-warm-breath`} />
-        <div className={`absolute -bottom-6 left-1/4 w-[440px] h-[200px] rounded-full ${skyTheme.orbLeft} blur-3xl opacity-50`} />
-        <div className={`absolute -bottom-6 right-1/4 w-[460px] h-[200px] rounded-full ${skyTheme.orbRight} blur-3xl opacity-50`} />
+        <div className={`absolute -bottom-16 inset-x-0 h-[300px] bg-gradient-to-t ${skyTheme.horizonGlow} blur-3xl opacity-80 animate-warm-breath`} />
+        <div className={`absolute -bottom-6 left-1/4 w-[480px] h-[220px] rounded-full ${skyTheme.orbLeft} blur-3xl opacity-55`} />
+        <div className={`absolute -bottom-6 right-1/4 w-[500px] h-[220px] rounded-full ${skyTheme.orbRight} blur-3xl opacity-55`} />
       </div>
 
-      <div className="w-full max-w-md rounded-[28px] p-6 sm:p-7 card-sunset-ideas border border-white/15 backdrop-blur-2xl shadow-[0_24px_70px_rgba(0,0,0,0.65)] relative overflow-hidden my-auto">
+      <div className="w-full max-w-[420px] rounded-[32px] p-6 sm:p-8 card-sunset-ideas border border-white/15 backdrop-blur-2xl shadow-[0_28px_80px_rgba(0,0,0,0.7)] relative overflow-hidden my-auto animate-fade-in">
         <div
-          className="absolute top-0 left-10 right-10 h-px"
-          style={{ background: 'linear-gradient(90deg, transparent, rgba(251,191,36,0.45), transparent)' }}
+          className="absolute top-0 left-12 right-12 h-px"
+          style={{ background: 'linear-gradient(90deg, transparent, rgba(251,191,36,0.5), transparent)' }}
         />
 
         {/* Brand Crest */}
-        <div className="text-center mb-5">
-          <div className="w-11 h-11 mx-auto rounded-full bg-gradient-to-br from-[#2a2620] to-[#141311] border border-white/15 flex items-center justify-center text-lg font-bold text-white shadow-lg mb-2.5">
+        <div className="text-center mb-6">
+          <div className="w-12 h-12 mx-auto rounded-full bg-gradient-to-br from-[#2a2620] to-[#141311] border border-white/15 flex items-center justify-center text-xl font-bold text-white shadow-[0_0_24px_rgba(245,158,11,0.2)] mb-3">
             ◈
           </div>
-          <h1 className="text-xl font-light tracking-widest text-white uppercase">CHRONA</h1>
-          <p className="text-[11px] font-mono text-neutral-300/80 mt-0.5">
-            Adaptive AI Time Copilot · Auto-Sync Name & Profile
+          <h1 className="text-2xl font-light tracking-[0.2em] text-white uppercase">CHRONA</h1>
+          <p className="text-[11px] font-mono text-neutral-300/80 mt-1">
+            Adaptive AI Time Copilot · Personal Workspace
           </p>
         </div>
 
-        {/* One-Click Social Login (Google, GitHub, Facebook) */}
-        <div className="space-y-2 mb-4">
-          <div className="grid grid-cols-3 gap-2">
+        {/* Social & 1-Click Free Access */}
+        <div className="space-y-2.5 mb-5">
+          <div className="grid grid-cols-2 gap-2.5">
             {SOCIAL_BUTTONS.map((btn) => {
               const info = providerMeta[btn.id]
               const isBusy = oauthLoading === btn.id
@@ -140,47 +132,46 @@ export default function Auth() {
                   onClick={() => handleOAuthClick(btn.id)}
                   title={
                     info?.enabled
-                      ? `Continue with ${btn.label} (auto-imports name & avatar)`
-                      : `Continue with ${btn.label}`
+                      ? `${btn.label} — auto-imports your name & photo`
+                      : btn.label
                   }
-                  className="py-2.5 px-2 rounded-full bg-white/[0.08] hover:bg-white/[0.15] border border-white/15 text-xs font-medium text-white transition-all flex items-center justify-center gap-1.5 active:scale-95 disabled:opacity-50"
+                  className="py-2.5 px-3 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-xs font-medium text-white transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50 shadow-sm"
                 >
                   {isBusy ? (
                     <span className="w-3.5 h-3.5 rounded-full border-2 border-white/30 border-t-amber-300 animate-spin" />
                   ) : (
                     btn.icon
                   )}
-                  <span className="text-[11px]">{btn.label}</span>
+                  <span>{btn.shortLabel}</span>
                 </button>
               )
             })}
           </div>
 
-          {/* 1-Click Free Instant Guest Workspace (Zero setup required) */}
           <button
             type="button"
             disabled={loading || oauthLoading !== null}
             onClick={handleGuestAccess}
-            className="w-full py-2.5 px-4 rounded-full bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-xs font-medium text-amber-100 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50"
+            className="w-full py-2.5 px-4 rounded-full bg-gradient-to-r from-amber-500/20 to-orange-500/15 hover:from-amber-500/30 hover:to-orange-500/25 border border-amber-400/35 text-xs font-medium text-amber-100 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50 shadow-md"
           >
-            <span>⚡</span>
+            <span>✧</span>
             <span>
               {oauthLoading === 'guest'
                 ? 'Creating Instant Workspace...'
-                : 'Continue Instantly (1-Click Free Account)'}
+                : 'Continue Instantly (Free Guest Access)'}
             </span>
           </button>
         </div>
 
-        <div className="relative flex items-center justify-center my-3.5">
+        <div className="relative flex items-center justify-center my-4">
           <div className="w-full border-t border-white/10" />
           <span className="px-3 text-[10px] font-mono uppercase tracking-wider text-neutral-400 bg-[#1a1816] rounded-full">
             or with email
           </span>
         </div>
 
-        {/* Email Mode Switcher */}
-        <div className="grid grid-cols-2 bg-[#1e1c18]/85 p-1 rounded-full border border-white/10 mb-4 shadow-inner">
+        {/* Mode Switcher */}
+        <div className="grid grid-cols-2 bg-[#1e1c18]/90 p-1 rounded-full border border-white/10 mb-4 shadow-inner">
           <button
             type="button"
             onClick={() => { setMode('login'); setError(null) }}
@@ -209,14 +200,14 @@ export default function Auth() {
           {mode === 'signup' && (
             <div>
               <label className="block text-[10px] font-mono uppercase tracking-wider text-neutral-300 mb-1">
-                Full Name <span className="text-neutral-500 normal-case">(optional — auto-filled if blank)</span>
+                Your Name <span className="text-neutral-500 normal-case">(optional — auto-filled)</span>
               </label>
               <input
                 type="text"
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 placeholder="Alex Rivera"
-                className="w-full px-4 py-2 rounded-2xl bg-black/35 border border-white/15 text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/60"
+                className="w-full px-4 py-2.5 rounded-2xl bg-black/35 border border-white/15 text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/60 transition-colors"
               />
             </div>
           )}
@@ -231,7 +222,7 @@ export default function Auth() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
-              className="w-full px-4 py-2 rounded-2xl bg-black/35 border border-white/15 text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/60"
+              className="w-full px-4 py-2.5 rounded-2xl bg-black/35 border border-white/15 text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/60 transition-colors"
             />
           </div>
 
@@ -246,12 +237,12 @@ export default function Auth() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Minimum 6 characters"
-              className="w-full px-4 py-2 rounded-2xl bg-black/35 border border-white/15 text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/60"
+              className="w-full px-4 py-2.5 rounded-2xl bg-black/35 border border-white/15 text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-amber-400/60 transition-colors"
             />
           </div>
 
           {error && (
-            <div className="p-2.5 rounded-2xl bg-rose-950/60 border border-rose-500/35 text-[11px] font-mono text-rose-200 leading-relaxed">
+            <div className="p-3 rounded-2xl bg-rose-950/60 border border-rose-500/35 text-[11px] font-mono text-rose-200 leading-relaxed">
               ⚠️ {error}
             </div>
           )}
@@ -259,17 +250,17 @@ export default function Auth() {
           <button
             type="submit"
             disabled={loading || oauthLoading !== null}
-            className="w-full py-2.5 rounded-full text-xs font-semibold tracking-wider uppercase text-white bg-[#1e1c19]/95 hover:bg-[#2b2723] border border-amber-400/35 shadow-[0_10px_28px_rgba(0,0,0,0.45)] transition-all disabled:opacity-50 active:scale-95"
+            className="w-full py-3 rounded-full text-xs font-semibold tracking-wider uppercase text-white bg-[#1e1c19]/95 hover:bg-[#2b2723] border border-white/20 hover:border-amber-400/50 shadow-[0_12px_32px_rgba(0,0,0,0.45)] transition-all disabled:opacity-50 active:scale-95"
           >
             {loading
-              ? (mode === 'signup' ? 'Creating Workspace...' : 'Authenticating...')
-              : (mode === 'signup' ? 'Create Personal Account →' : 'Enter Chrona →')}
+              ? (mode === 'signup' ? 'Creating Workspace...' : 'Signing In...')
+              : (mode === 'signup' ? 'Create Account →' : 'Sign In →')}
           </button>
         </form>
 
-        <div className="mt-4 pt-3 border-t border-white/10 text-center">
+        <div className="mt-5 pt-3.5 border-t border-white/10 text-center">
           <p className="text-[10px] font-mono text-neutral-400">
-            🔒 Protected with JWT auth & strict per-user schedule isolation
+            🔒 Isolated personal schedule · Manage phone alerts & profile under your Profile menu
           </p>
         </div>
       </div>

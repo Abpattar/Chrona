@@ -207,32 +207,11 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* ── Header: Centered title with sleek quick Repair / Clear pills ─────── */}
-      <div className="flex-none relative pt-1 sm:pt-2 pb-1 z-10 flex items-center justify-center">
-        <h1 className="text-2xl sm:text-4xl md:text-5xl font-light tracking-tight text-white/95 drop-shadow-[0_4px_16px_rgba(0,0,0,0.5)] text-center">
+      {/* ── Header: Clean centered title matching sky horizon aesthetic ──────── */}
+      <div className="flex-none text-center pt-1 sm:pt-2 pb-1 relative z-10">
+        <h1 className="text-2xl sm:text-4xl md:text-5xl font-light tracking-tight text-white/95 drop-shadow-[0_4px_16px_rgba(0,0,0,0.5)]">
           Great ideas live here
         </h1>
-
-        <div className="hidden sm:flex items-center gap-2 absolute right-0 top-1/2 -translate-y-1/2">
-          <button
-            onClick={handleCronosRepairDay}
-            title="Run Cronos Adaptive Day Repair"
-            className="px-3.5 py-1.5 rounded-full text-[11px] font-medium text-amber-200 bg-[#1e1c19]/80 hover:bg-[#2b2723] border border-amber-500/30 transition-all flex items-center gap-1.5 backdrop-blur-xl shadow-md active:scale-95"
-          >
-            <span>🛡️</span>
-            <span>Repair Day</span>
-          </button>
-
-          {allActiveTasks.length > 0 && (
-            <button
-              onClick={handleClearSchedule}
-              title="Clear all tasks"
-              className="px-3 py-1.5 rounded-full text-[11px] font-medium text-neutral-300 hover:text-rose-200 bg-[#1e1c19]/75 hover:bg-rose-950/60 border border-white/10 transition-all backdrop-blur-xl active:scale-95"
-            >
-              Clear
-            </button>
-          )}
-        </div>
       </div>
 
       {/* ── Center Stage: 3D Cylindrical Carousel (Image 1/3) or Grid View ────── */}

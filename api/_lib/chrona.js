@@ -990,6 +990,70 @@ export function extractOAuthProfile(userObj = {}) {
   return { email, full_name: fullName, avatar_url: avatarUrl, oauth_provider: provider }
 }
 
+export function computeUserStatsJS(items = [], meta = {}) {
+  const nowMs = Date.now()
+  const activeList = (items || []).filter((it) => it && it.status !== 'cancelled')
+  const totalTasks = activeList.length
+  const completedItems = activeList.filter((it) => it.status === 'completed')
+  const missedItems = activeList.filter(
+    (it) =>
+      it.status === 'skipped' ||
+      (it.status === 'scheduled' && it.end_time && new Date(it.end_time).getTime() < nowMs - 5 * 60 * 1000)
+  )
+  const upcomingItems = activeList.filter(
+    (it) => it.status !== 'completed' && it.status !== 'skipped' && (!it.end_time || new Date(it.end_time).getTime() >= nowMs - 5 * 60 * 1000)
+  )
+  const rescheduledItems = activeList.filter((it) => Boolean(it.auto_rescheduled))
+  const rescheduledCompleted = rescheduledItems.filter((it) => it.status === 'completed')
+  const repairLogs = Array.isArray(meta?.repair_logs) ? meta.repair_logs : []
+  const rescheduledCount = Math.max(rescheduledItems.length, repairLogs.length)
+
+  const resolvedDen = completedItems.length + missedItems.length
+  let productivityScore = 0
+  let statusLabel = 'Fresh Workspace'
+  let insight = 'Ask Chrona AI in Chat to add your day or routines — your status updates automatically as you complete and adapt tasks.'
+
+  if (totalTasks > 0 && resolvedDen === 0) {
+    productivityScore = 0
+    statusLabel = 'Scheduled & Ready'
+    insight = `You have ${upcomingItems.length} scheduled task(s) queued. Complete sessions or chat with Chrona AI to rebalance anytime.`
+  } else if (resolvedDen > 0) {
+    productivityScore = Math.min(100, Math.round((completedItems.length / resolvedDen) * 100))
+    if (productivityScore >= 85) statusLabel = 'Peak Flow'
+    else if (productivityScore >= 65) statusLabel = 'Highly Productive'
+    else if (productivityScore >= 40) statusLabel = 'Steady Momentum'
+    else statusLabel = 'Needs Focus Repair'
+
+    const parts = [`Completed ${completedItems.length} of ${resolvedDen} resolved task(s)`]
+    if (rescheduledCompleted.length > 0) {
+      parts.push(`${rescheduledCompleted.length} rescheduled task(s) finished cleanly`)
+    }
+    if (missedItems.length > 0) {
+      parts.push(`${missedItems.length} missed/deferred — ask Chrona AI in Chat to reschedule`)
+    }
+    insight = parts.join('. ') + '.'
+  }
+
+  return {
+    total_tasks: totalTasks,
+    completed_tasks: completedItems.length,
+    active_tasks: upcomingItems.length,
+    missed_tasks: missedItems.length,
+    rescheduled_count: rescheduledCount,
+    rescheduled_completed_count: rescheduledCompleted.length,
+    productivity_score: productivityScore,
+    status_label: statusLabel,
+    insight,
+    rescheduled_completed_tasks: rescheduledCompleted.slice(0, 10).map((it) => ({
+      id: it.id,
+      title: it.title,
+      completed_at: it.actual_end || it.updated_at || it.end_time,
+      note: it.completion_note || it.transition_reason || '',
+    })),
+    recent_reschedules: repairLogs.slice(0, 8),
+  }
+}
+
 export async function updateUserMeta(supabase, userId, patch) {
   const cur = await getUserMeta(supabase, userId)
   const next = { ...cur, ...patch, updated_at: new Date().toISOString() }

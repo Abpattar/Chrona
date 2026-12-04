@@ -410,6 +410,13 @@ class TestChronaV4Acceptance:
             me_res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {gd['access_token']}"})
             assert me_res.status_code == 200
             assert me_res.json()["user"]["id"] == g_uid
+
+            st_res = client.get("/api/auth/stats", headers={"Authorization": f"Bearer {gd['access_token']}"})
+            assert st_res.status_code == 200
+            st_data = st_res.json()
+            assert "productivity_score" in st_data
+            assert "rescheduled_completed_count" in st_data
+            assert "missed_tasks" in st_data
         finally:
             if g_uid:
                 _cleanup_supabase_user(g_uid)

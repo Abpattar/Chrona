@@ -188,6 +188,8 @@ export const api = {
 
   me: () => request('/api/auth/me'),
 
+  authStats: () => request('/api/auth/stats'),
+
   authProviders: () => request('/api/auth/providers'),
 
   oauthUrl: (provider, redirectTo = window.location.origin) =>
