@@ -1203,21 +1203,104 @@ export async function notifyUserJS(supabase, userId, { title, body, eventType = 
 
   const whUrl = meta?.integrations?.webhook?.config?.webhook_url
   if (whUrl) {
+    const asciiTitle = String(title || 'Chrona Alert').replace(/[^\x20-\x7E]+/g, '').trim() || 'Chrona Alert'
     try {
       const r = await fetch(whUrl, {
         method: 'POST',
-        headers: whUrl.includes('ntfy.sh/') ? { Title: title.slice(0, 100) } : { 'Content-Type': 'application/json' },
+        headers: whUrl.includes('ntfy.sh/') ? { Title: asciiTitle.slice(0, 100) } : { 'Content-Type': 'application/json' },
         body: whUrl.includes('ntfy.sh/') ? body : JSON.stringify({ source: 'chrona', event_type: eventType, title, body }),
       })
-      if (r.ok) externalDelivered = true
-      results.push({ channel: 'webhook', delivered: r.ok, status: r.ok ? 'sent' : 'failed' })
+      const ok = r.ok
+      if (ok) externalDelivered = true
+      logs.unshift({
+        id: `notif-wh-${Date.now()}`,
+        user_id: userId,
+        channel: 'webhook',
+        recipient: whUrl,
+        title,
+        body,
+        event_type: eventType,
+        status: ok ? 'sent' : 'failed',
+        error_detail: ok ? null : `HTTP ${r.status}`,
+        read_at: null,
+        created_at: nowIso,
+      })
+      results.push({ channel: 'webhook', recipient: whUrl, delivered: ok, status: ok ? 'sent' : 'failed' })
     } catch (e) {
-      results.push({ channel: 'webhook', delivered: false, status: 'failed', error: e.message })
+      logs.unshift({
+        id: `notif-wh-${Date.now()}`,
+        user_id: userId,
+        channel: 'webhook',
+        recipient: whUrl,
+        title,
+        body,
+        event_type: eventType,
+        status: 'failed',
+        error_detail: e.message,
+        read_at: null,
+        created_at: nowIso,
+      })
+      results.push({ channel: 'webhook', recipient: whUrl, delivered: false, status: 'failed', error: e.message })
     }
   }
 
   await updateUserMeta(supabase, userId, { notification_logs: logs.slice(0, 40) })
   return { in_app_saved: true, external_delivered: externalDelivered, results }
+}
+
+export async function checkTaskRemindersJS(supabase, userId, items = [], tzCtx = { offsetMinutes: 330 }) {
+  const meta = await getUserMeta(supabase, userId)
+  const reminded = { ...(meta.reminded_tasks || {}) }
+  const nowMs = Date.now()
+  const triggered = []
+
+  const fmtLocal = (iso) => {
+    if (!iso) return ''
+    const ms = new Date(iso).getTime() + (tzCtx.offsetMinutes || 330) * 60000
+    const d = new Date(ms)
+    const hh = d.getUTCHours()
+    const mm = String(d.getUTCMinutes()).padStart(2, '0')
+    const ap = hh >= 12 ? 'PM' : 'AM'
+    return `${hh % 12 || 12}:${mm} ${ap}`
+  }
+
+  for (const it of items) {
+    if (!it || !it.id || it.status === 'completed' || it.status === 'cancelled' || it.status === 'skipped') continue
+    const sMs = it.start_time ? new Date(it.start_time).getTime() : null
+    const eMs = it.end_time ? new Date(it.end_time).getTime() : null
+
+    if (sMs && sMs >= nowMs && sMs <= nowMs + 20 * 60000) {
+      const k = `upcoming:${it.id}:${it.start_time}`
+      if (!reminded[k]) {
+        reminded[k] = new Date(nowMs).toISOString()
+        const res = await notifyUserJS(supabase, userId, {
+          title: `Upcoming Task: ${it.title}`,
+          body: `Starts soon at ${fmtLocal(it.start_time)}. Stay ready!`,
+          eventType: 'task_reminder',
+        })
+        triggered.push({ type: 'upcoming', task_id: it.id, title: it.title, delivery: res })
+      }
+    } else if (eMs && eMs < nowMs - 2 * 60000 && eMs >= nowMs - 4 * 3600000) {
+      const k = `due:${it.id}:${it.end_time}`
+      if (!reminded[k]) {
+        reminded[k] = new Date(nowMs).toISOString()
+        const res = await notifyUserJS(supabase, userId, {
+          title: `Needs Completion: ${it.title}`,
+          body: `Ended at ${fmtLocal(it.end_time)}. Mark it done in Chrona or ask AI in Chat to reschedule.`,
+          eventType: 'task_due',
+        })
+        triggered.push({ type: 'needs_completion', task_id: it.id, title: it.title, delivery: res })
+      }
+    }
+  }
+
+  if (triggered.length > 0) {
+    const keys = Object.keys(reminded).slice(-60)
+    const trimmed = {}
+    for (const k of keys) trimmed[k] = reminded[k]
+    await updateUserMeta(supabase, userId, { reminded_tasks: trimmed })
+  }
+  return { checked: items.length, triggered_count: triggered.length, triggered }
 }
 
 // ── Cronos Adaptive Day Repair (Vercel JS) ──────────────────────────────────

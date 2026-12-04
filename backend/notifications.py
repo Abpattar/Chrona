@@ -377,10 +377,11 @@ def send_user_notification(
         if wh_url:
             try:
                 if "ntfy.sh/" in wh_url:
+                    ascii_title = re.sub(r"[^\x20-\x7E]+", "", title or "Chrona Alert").strip() or "Chrona Alert"
                     r = requests.post(
                         wh_url,
                         data=body.encode("utf-8"),
-                        headers={"Title": title[:100]},
+                        headers={"Title": ascii_title[:100]},
                         timeout=6,
                     )
                 else:

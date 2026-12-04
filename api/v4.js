@@ -16,6 +16,7 @@ import {
   getNotificationCapabilities,
   deliverExternalNotificationJS,
   notifyUserJS,
+  checkTaskRemindersJS,
   runCronosRepairJS,
   parseIcsContentJS,
   generateIcsFeedJS,
@@ -870,6 +871,12 @@ export default async function handler(req, res) {
         preferredChannel: body.channel,
       })
       return res.status(200).json(resNotif)
+    }
+
+    if (route === 'notifications/reminders/check' && req.method === 'POST') {
+      const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
+      const reminderRes = await checkTaskRemindersJS(supabase, userId, rawItems, tzCtx)
+      return res.status(200).json(reminderRes)
     }
 
     // ── TASK ACTIONS & ITEM UPDATES ──────────────────────────────────────────

@@ -494,6 +494,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  checkReminders: () =>
+    request('/api/notifications/reminders/check', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
   // ── Behavior ──────────────────────────────────────────────
   behaviorProfile: () => request('/api/behavior/profile'),
 

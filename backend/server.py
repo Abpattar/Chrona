@@ -5027,6 +5027,52 @@ async def notifications_test(body: NotificationTestRequest, user_id: str = Depen
         preferred_channel=body.channel,
     )
 
+@app.post("/api/notifications/reminders/check")
+async def notifications_reminders_check(req: Request, user_id: str = Depends(get_user_id)):
+    """Check upcoming (<20m) or overdue tasks needing completion and send deduplicated alerts."""
+    tz = get_user_timezone(req)
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+    items = resp.json() if resp.status_code == 200 and isinstance(resp.json(), list) else []
+    meta = get_or_create_user_meta(user_id)
+    reminded = dict(meta.get("reminded_tasks") or {})
+    now_utc = _now_utc()
+    triggered = []
+
+    for it in items:
+        tid = it.get("id")
+        st = it.get("status")
+        if not tid or st in ("completed", "cancelled", "skipped"):
+            continue
+        s_dt = _parse_dt(it.get("start_time"), tz)
+        e_dt = _parse_dt(it.get("end_time"), tz)
+        if s_dt and now_utc <= s_dt.astimezone(timezone.utc) <= now_utc + timedelta(minutes=20):
+            key = f"upcoming:{tid}:{it.get('start_time')}"
+            if key not in reminded:
+                reminded[key] = now_utc.isoformat()
+                res = send_user_notification(
+                    user_id=user_id,
+                    title=f"Upcoming Task: {it.get('title')}",
+                    body=f"Starts soon at {s_dt.astimezone(tz).strftime('%I:%M %p')}.",
+                    event_type="task_reminder",
+                )
+                triggered.append({"type": "upcoming", "task_id": tid, "title": it.get("title"), "delivery": res})
+        elif e_dt and (now_utc - timedelta(hours=4)) <= e_dt.astimezone(timezone.utc) < (now_utc - timedelta(minutes=2)):
+            key = f"due:{tid}:{it.get('end_time')}"
+            if key not in reminded:
+                reminded[key] = now_utc.isoformat()
+                res = send_user_notification(
+                    user_id=user_id,
+                    title=f"Needs Completion: {it.get('title')}",
+                    body=f"Ended at {e_dt.astimezone(tz).strftime('%I:%M %p')}. Mark it completed or reschedule in Chat.",
+                    event_type="task_due",
+                )
+                triggered.append({"type": "needs_completion", "task_id": tid, "title": it.get("title"), "delivery": res})
+
+    if triggered:
+        trimmed = dict(list(reminded.items())[-60:])
+        update_user_meta(user_id, {"reminded_tasks": trimmed})
+    return {"checked": len(items), "triggered_count": len(triggered), "triggered": triggered}
+
 # ==============================
 # STARTUP
 # ==============================

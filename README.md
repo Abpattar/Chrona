@@ -1,209 +1,122 @@
 # Chrona — Adaptive AI Time-Management Copilot
 
-> **Drop your exam timetable, syllabus, or daily routine—or manage everything in natural language. Chrona extracts commitments with Gemini Vision, detects repeated tasks automatically, updates/reschedules/clears events directly from chat, and organizes your timeline into a 2D Pin-Board Mind Map and interactive 3D Card Deck.**
+Chrona is a full-stack AI personal scheduling and day-repair assistant designed for students and busy professionals. Speak or type naturally in **Chrona AI Chat**, upload a timetable screenshot or PDF syllabus, and let Chrona extract multi-task schedules, reason dynamic transition buffers, detect disruptions, automatically rebalance conflicts while preserving fixed commitments, and keep you updated with live productivity insights and phone alerts.
 
-[![Live Demo](https://img.shields.io/badge/Live_Demo-Vercel-black?style=flat-square&logo=vercel)](https://neuravex-two.vercel.app)
-[![Status](https://img.shields.io/badge/Status-v2.1_Live-emerald?style=flat-square)](https://github.com/Abpattar/Chrona)
-[![Frontend](https://img.shields.io/badge/Frontend-React_18_+_Vite_+_Tailwind-sky?style=flat-square)](https://vitejs.dev/)
-[![Serverless](https://img.shields.io/badge/Vercel_API-Node.js_Serverless-black?style=flat-square)](https://vercel.com/)
-[![Backend](https://img.shields.io/badge/Local_Backend-FastAPI_+_Python_3.12-blue?style=flat-square)](https://fastapi.tiangolo.com/)
-[![AI Engine](https://img.shields.io/badge/AI-Gemini_Multimodal_+_Groq_Pool-purple?style=flat-square)](https://ai.google.dev/)
-[![License](https://img.shields.io/badge/License-MIT-slate?style=flat-square)](LICENSE)
-
-🌐 **Live Vercel Application:** [https://neuravex-two.vercel.app](https://neuravex-two.vercel.app)
+**Live Application:** [https://neuravex-two.vercel.app](https://neuravex-two.vercel.app)
 
 ---
 
-## 🌟 Key Features
+## Core Capabilities
 
-### 1. ✧ Context-Aware Agentic Chat (`/chat`)
-Chrona AI loads your live schedule and recent conversation history so you can perform **any** scheduling action in plain English:
-- **Add Commitments:** Natural language task/event parsing with timezone-aware ISO scheduling.
-- **Cancel & Reschedule In-Place:** Prompts like *"My exam on Nov 28 got cancelled, now it's on Dec 1"* update the existing event cleanly without leaving stale duplicates behind.
-- **Bulk Clear & Range Actions:** Commands like *"Clear all tasks in December"*, *"Clear this month"*, or *"Remove all meetings tomorrow"* clear matching database rows in one shot.
-- **Repeated-Task Protection:** Automatically detects exact and fuzzy repeats (including variants with/without course codes like `CS2205 Cloud Computing Exam` vs `Cloud Computing Exam`) and informs you instead of creating duplicates.
-
-### 2. 📄 Multimodal Timetable & Document Extraction (`/chat`, `/week`)
-- Drag-and-drop or attach (`📎`) timetable screenshots (PNG, JPG, JPEG, WebP), syllabi PDFs, or text/CSV files.
-- Powered by Google Gemini Multimodal Vision with automatic model fallback (`gemini-flash-lite-latest`, `gemini-3-flash-preview`, `gemini-3.5-flash-lite`, `gemini-3.5-flash`) and client timezone normalization.
-- Extracts titles, dates, start/end times, venues, priority, and movability in a single pass.
-
-### 3. 📌 Pin-Board Mind Map & Week Grid (`/calendar`, `/week`)
-- **Pin-Board Mind Map (`/calendar`):** Compact 2D wrapped pin-board grid built with ReactFlow—framed day columns with washi-tape headers, color-coded 3D push-pins (`Anchor`, `Priority`, `Fluid`, `Done`), dashed pin threads, search & status filters, drag-to-rearrange notes, one-click `Move` (auto-reschedule), `Done`, `💡 Explain`, and **`Clear Pins`**.
-- **Week Grid (`/week`):** Clean 7-day calendar timeline view with quick AI command bar, file upload, and task actions.
-
-### 4. 🃏 Interactive 3D Card Deck (`/dashboard`)
-- Tactile 3D card stack (`Deck` mode) with bounded depth layering for any number of active tasks, smooth cycling, `Complete`, `Reschedule`, and `Defer` controls.
-- Toggle to **Grid** mode for multi-card scanning and quick clear controls.
-- Ambient glowing particle background inside a screen-fit `100dvh` layout.
-
-### 5. 🧠 Dynamic AI Buffers & 3-Axis Stakes (Local FastAPI Engine)
-- **3-Axis Stakes:** Classifies commitments as **Immovable** (exams, lectures, appointments), **Negotiable** (priority study/workouts), or **Fluid** (flexible tasks).
-- **Dynamic Transition Buffers:** Reasons commute, prep, and cognitive decompression gaps without rigid hardcoded intervals (`backend/scheduling/transitions.py`).
+- **Voice-First & Conversational Scheduling (`/chat`)**
+  - Create multiple tasks from a single natural-language or voice command (Web Speech API + `MediaRecorder` transcription via Groq Whisper / Gemini audio fallback).
+  - Context-aware schedule edits, cancellations, bulk clears, repeated-task deduplication, and multimodal timetable/PDF extraction (`📎` drag-and-drop).
+- **Cronos Adaptive Day Repair (Chat-Driven)**
+  - Automatically detects unexpected conflicts (e.g. a sudden 5–6 PM meeting), preserves immovable anchors (college lectures, exams, appointments), recalculates priorities/urgencies, moves flexible tasks into open focus windows, explains every adjustment, and dispatches alerts.
+- **Dynamic Sky-Horizon Dashboard, Mind Map & Week Grid**
+  - **Today (`/dashboard`):** 3D interactive Card Deck & Grid view with time-of-day sky atmosphere, live digital counter, and Focus/Pomodoro timer modal.
+  - **Mind Map (`/calendar`) & Week Grid (`/week`):** Spatial workflow graph and 7-day calendar timeline with conflict markers, drag-to-adjust cards, and quick AI actions.
+- **Accounts, Profile & Auto-Tracked Productivity Status**
+  - Isolated per-user workspaces backed by Supabase Auth & JWT verification, supporting **Google / Facebook OAuth** (auto-importing name and profile photo), **1-Click Instant Guest Workspace**, and **Email Sign-Up/Login**.
+  - Accessible directly from the header **Profile menu** → **Settings** (`Status`, `Edit Profile`, `Phone & Alerts`, `Calendars & Apps`), computing live productivity score, completed tasks, reschedules, missed items, and rescheduled-to-completed wins.
+- **Calendar Sync & Real-Time Phone Notifications**
+  - 2-way Google Calendar OAuth & free universal `.ics` / iCal URL/file sync without duplicates, plus Todoist import and smart delivery/timer action links.
+  - Automatic reminders for upcoming tasks and overdue completions plus schedule-repair notifications via In-App inbox, free **`ntfy.sh` push / webhooks**, and **Twilio WhatsApp / SMS** (or Meta WhatsApp Cloud API).
 
 ---
 
-## 🏗️ Architecture & Project Structure
+## Project Structure
 
 ```text
 Chrona/
-├── api/                              # Vercel Serverless Functions (Node.js)
-│   ├── _lib/chrona.js                # Shared Gemini failover, Supabase helpers, operations engine & dedup
-│   ├── chat.js                       # POST /api/chat (context-aware agentic chat + ops)
-│   ├── chat/upload.js                # POST /api/chat/upload (multipart Gemini Vision/PDF extraction)
-│   ├── context.js                    # GET  /api/context (today/week snapshot)
+├── api/                              # Vercel Node.js Serverless API (10 endpoints)
+│   ├── _lib/chrona.js                # Gemini/Groq failover, Supabase helpers, Cronos repair, stats & alerts
+│   ├── v4.js                         # Consolidated Auth, OAuth, Stats, Reminders, Integrations & Fixed anchor router
+│   ├── chat.js                       # POST /api/chat (conversational scheduling + inline Cronos repair)
+│   ├── chat/upload.js                # POST /api/chat/upload (multimodal image/PDF extraction)
+│   ├── context.js                    # GET  /api/context (today/week disjoint schedule snapshot)
 │   ├── events.js                     # GET  /api/events
 │   ├── health.js                     # GET  /api/health
 │   ├── process-event.js              # POST /api/process-event
-│   ├── schedule/
-│   │   ├── auto-reschedule.js        # POST /api/schedule/auto-reschedule
-│   │   ├── clear.js                  # DELETE /api/schedule/clear
-│   │   ├── items.js                  # GET  /api/schedule/items
-│   │   └── items/[id].js             # PATCH/DELETE /api/schedule/items/:id
-│   └── tasks/
-│       ├── complete.js               # POST /api/tasks/complete
-│       └── skip.js                   # POST /api/tasks/skip
-├── backend/                          # Optional Local FastAPI + LangGraph Scheduling Engine
-│   ├── server.py                     # FastAPI core application & EDF pipeline
-│   ├── ai_router.py                  # Gemini Vision + Groq Key Pool router
-│   ├── scheduling/                   # EDF, conflict detection, transitions, repair engine
-│   ├── agents/                       # Parser, enrichment, explanation, repair agents
-│   └── requirements.txt              # Python dependencies
-├── src/
+│   └── schedule/
+│       ├── auto-reschedule.js        # POST /api/schedule/auto-reschedule
+│       ├── clear.js                  # DELETE /api/schedule/clear
+│       └── items.js                  # GET/POST /api/schedule/items
+│
+├── backend/                          # Python FastAPI Backend (local engine + test suite)
+│   ├── server.py                     # FastAPI app, scheduling pipeline, auth, stats, reminders & endpoints
+│   ├── auth.py                       # Supabase Auth + local PBKDF2/HS256 JWT + Google/Facebook OAuth
+│   ├── ai_router.py                  # Multi-key Gemini + Groq LLM router with automatic fallback
+│   ├── voice.py                      # Groq Whisper + Gemini audio transcription
+│   ├── notifications.py              # OTP phone verification, Twilio WhatsApp/SMS, Meta WhatsApp & ntfy.sh
+│   ├── integrations.py               # Google Calendar OAuth, ICS parser/feed, Todoist & delivery links
+│   ├── scheduling/
+│   │   ├── conflict.py               # Overlap & fixed-commitment conflict detection
+│   │   ├── cronos_repair.py          # Adaptive day repair & priority/urgency recalculation
+│   │   ├── edf.py                    # Deadline-aware scheduling engine
+│   │   ├── repair_engine.py          # Strategy proposals & slot scoring
+│   │   ├── transitions.py            # AI cognitive/travel recovery gap reasoning
+│   │   └── validator.py              # Schedule integrity & constraint validator
+│   ├── agents/                       # Parsing, ingestion, enrichment, repair & explanation modules
+│   ├── behavior/                     # Behavioral profile & EMA habit predictor
+│   ├── cache/redis_client.py         # Upstash Redis cache with in-memory fallback
+│   └── db/                           # Supabase client & encrypted SQLite local store
+│
+├── src/                              # React 18 + Vite + Tailwind CSS Frontend
+│   ├── App.jsx                       # Unified shell, 4-tab nav, alerts bell, Profile menu & Focus timer
+│   ├── context/AuthContext.jsx       # JWT session, OAuth callback handler & user profile state
+│   ├── lib/                          # API client & sky theme helpers
 │   ├── components/
-│   │   ├── CardStack.jsx             # Bounded 3D interactive card deck
-│   │   ├── CalendarMindmap.jsx       # 2D Pin-Board Mind Map (ReactFlow)
-│   │   ├── CalendarView.jsx          # 7-day Week Grid view
-│   │   └── ParticleBackground.jsx    # Ambient glowing particle canvas
-│   ├── pages/
-│   │   ├── Dashboard.jsx             # Today view (Deck / Grid toggle)
-│   │   ├── Chat.jsx                  # Chrona AI chat & multimodal upload
-│   │   └── Calendar.jsx              # Mind Map & Week Grid wrapper
-│   ├── lib/api.js                    # Unified API client (Vercel /api & local :8000)
-│   └── App.jsx                       # Unified navigation & routing
-├── supabase/migrations/              # PostgreSQL schema migrations
-├── tests/                            # Pytest scheduling & E2E tests
-├── run_servers.py                    # Local dual dev server launcher
-└── vercel.json                       # Vercel Vite + /api routing config
+│   │   ├── SettingsModal.jsx         # Profile editor, Productivity Status, Phone/ntfy Alerts & Calendars
+│   │   ├── CardStack.jsx             # 3D interactive schedule deck
+│   │   ├── CalendarMindmap.jsx       # ReactFlow pin-board mind map
+│   │   ├── CalendarView.jsx          # 7-day calendar timeline grid
+│   │   ├── FocusTimerModal.jsx       # Live Pomodoro/focus session modal
+│   │   ├── RepairPanel.jsx           # Contextual task repair drawer
+│   │   ├── FlipCounter.jsx           # Digital active/completed counter
+│   │   └── GreetingQuote.jsx         # Time-of-day greeting widget
+│   └── pages/
+│       ├── Auth.jsx                  # Google, Facebook, Instant Guest & Email authentication
+│       ├── Dashboard.jsx             # Sky-horizon Card Deck & Grid overview
+│       ├── Chat.jsx                  # Copilot daylight Hub & conversational/voice AI stream
+│       └── Calendar.jsx              # Mind Map / Week Grid route wrapper
+│
+├── supabase/migrations/              # Postgres schemas & per-user RLS migrations
+├── tests/                            # End-to-end, scheduling engine & acceptance pytest suites
+├── vercel.json                       # Build config, SPA routing & /api/v4 rewrites
+└── run_servers.py                    # Local FastAPI + Vite dev runner
 ```
 
 ---
 
-## 🚀 Quick Start
+## Local Setup & Environment Variables
 
-### Prerequisites
-- **Node.js**: v18+ (v20+ recommended)
-- **Python**: 3.10+ (only required if running the local FastAPI backend)
-- **Keys**: Google Gemini API key (`GEMINI_API_KEY`) and Supabase project (`SUPABASE_URL`, `SUPABASE_ANON_KEY`)
+### 1. Environment Variables (`.env`)
 
-### 1. Clone & Install
+Copy `.env.example` to `.env` and configure:
+
+- **Core (Required):** `GEMINI_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY`, `VITE_API_URL=/api`
+- **AI Fallback & Cache (Recommended):** `GROQ_API_KEY`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`
+- **Notifications (Optional):** `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM`, `TWILIO_SMS_FROM`, or `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` (free **`ntfy.sh`** push webhooks require zero keys)
+- **OAuth / Calendar (Optional):** Configure Google / Facebook in Supabase Auth Providers or set `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `FACEBOOK_APP_ID` / `FACEBOOK_APP_SECRET`
+
+### 2. Run Locally
 
 ```bash
-git clone https://github.com/Abpattar/Chrona.git
-cd Chrona
-
-# Install frontend & Vercel serverless dependencies
+# Install frontend dependencies
 npm install
 
-# Optional: setup local Python FastAPI backend
-cd backend
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-cd ..
+# Install Python backend dependencies
+python3 -m venv backend/venv
+./backend/venv/bin/pip install -r backend/requirements.txt
+
+# Start both backend (:8000) and frontend (:5173)
+python3 run_servers.py
 ```
 
-### 2. Configure Environment Variables
-
-Copy `.env.example` to `.env`:
+### 3. Run Verification Tests
 
 ```bash
-cp .env.example .env
-```
-
-Set your credentials in `.env`:
-```env
-GEMINI_API_KEY=your_gemini_api_key_here
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_ANON_KEY=your_supabase_anon_key
-
-# Local frontend -> FastAPI backend (leave unset or /api on Vercel)
-VITE_API_URL=http://localhost:8000
-
-# Optional for local FastAPI Groq pool & Redis cache
-GROQ_API_KEY=your_primary_groq_key
-UPSTASH_REDIS_REST_URL=
-UPSTASH_REDIS_REST_TOKEN=
-```
-
-### 3. Run Locally
-
-- **With full local FastAPI + Vite (`:8000` + `:5173`):**
-  ```bash
-  python3 run_servers.py
-  ```
-- **Frontend only (pointing to local Vite dev server):**
-  ```bash
-  npm run dev
-  ```
-
----
-
-## 🌿 Branching & Collaboration Workflow
-
-- `main` — Core full-stack & backend baseline.
-- `ui` — Active frontend development branch (safe to work in `src/` without touching `api/` serverless handlers).
-
-```bash
-git fetch origin
-git checkout ui
-npm install
-npm run dev
-```
-
----
-
-## 🌐 API Overview
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/api/health` | Service health check |
-| `POST` | `/api/chat` | Context-aware chat: add, reschedule, cancel, complete, or clear tasks |
-| `POST` | `/api/chat/upload` | Multipart timetable image / PDF / text extraction |
-| `GET` | `/api/context` | Today, upcoming week, and summary stats |
-| `GET` | `/api/schedule/items` | Deduplicated active scheduled items |
-| `PATCH` / `DELETE` | `/api/schedule/items/:id` | Update or remove a specific item |
-| `POST` | `/api/schedule/auto-reschedule` | Move a task (or unplaced tasks) to the next open slot |
-| `DELETE` | `/api/schedule/clear` | Clear all scheduled items for the user |
-| `POST` | `/api/tasks/complete` | Mark a task as completed |
-| `POST` | `/api/tasks/skip` | Defer/skip a task |
-| `GET` | `/api/events` | Fetch raw events from Supabase |
-
----
-
-## 🧪 Testing & Build
-
-```bash
-# Frontend production build
+PYTHONPATH=.:backend ./backend/venv/bin/pytest tests/ -v
 npm run build
-
-# Optional: backend scheduling engine tests
-PYTHONPATH=backend backend/venv/bin/pytest tests/test_scheduling_engine.py
 ```
-
----
-
-## 🚢 Deployment (Vercel)
-
-```bash
-npm run build
-vercel --prod
-```
-
-Ensure `GEMINI_API_KEY`, `SUPABASE_URL`, and `SUPABASE_ANON_KEY` are configured in **Vercel → Project Settings → Environment Variables** for both Production and Preview environments.
-
----
-
-## 📄 License
-
-MIT License. Designed and developed with Chrona Adaptive AI.

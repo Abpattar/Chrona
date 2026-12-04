@@ -501,9 +501,10 @@ export default function SettingsModal({ initialTab = 'status', onClose }) {
                     </div>
 
                     <div className="p-2.5 rounded-2xl bg-black/35 border border-white/10 text-[11px] font-mono text-neutral-300 space-y-1">
-                      <div>SMS (Twilio): {capabilities?.capabilities?.sms_configured ? '✅ Ready' : '⚠️ Missing Twilio keys'}</div>
-                      <div>WhatsApp: {capabilities?.capabilities?.whatsapp_configured ? '✅ Ready' : '⚠️ Missing WhatsApp keys'}</div>
-                      <div>In-App & Push: ✅ Active</div>
+                      <div>SMS (Twilio): {capabilities?.capabilities?.sms_configured ? '✅ Ready' : '⚠️ Needs Twilio phone number'}</div>
+                      <div>WhatsApp (Twilio): {capabilities?.capabilities?.whatsapp_configured ? '✅ Sandbox Connected' : '⚠️ Missing WhatsApp keys'}</div>
+                      <div>ntfy.sh Push: {connectedMap.webhook ? `✅ ${connectedMap.webhook?.config?.webhook_url || 'Connected'}` : '⚠️ Set in Calendars & Apps'}</div>
+                      <div>In-App Alerts: ✅ Active</div>
                     </div>
 
                     <form onSubmit={handleSendOtp} className="space-y-2.5">

@@ -62,8 +62,15 @@ function ChronaShell() {
   useEffect(() => {
     fetchNotifs()
     if (!isAuthenticated) return
-    const id = setInterval(fetchNotifs, 20000)
-    return () => clearInterval(id)
+    api.checkReminders().then((r) => { if (r?.triggered_count > 0) fetchNotifs() }).catch(() => {})
+    const id = setInterval(fetchNotifs, 25000)
+    const remId = setInterval(() => {
+      api.checkReminders().then((r) => { if (r?.triggered_count > 0) fetchNotifs() }).catch(() => {})
+    }, 90000)
+    return () => {
+      clearInterval(id)
+      clearInterval(remId)
+    }
   }, [fetchNotifs, isAuthenticated])
 
   const handleOpenNotifs = async () => {
