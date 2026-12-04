@@ -1,11 +1,12 @@
-import { setCors, getUserId, getSupabase } from './_lib/chrona.js'
+import { setCors, resolveUserId, getSupabase } from './_lib/chrona.js'
 
 export default async function handler(req, res) {
   setCors(res, 'GET, OPTIONS')
 
   if (req.method === 'OPTIONS') return res.status(200).end()
 
-  const userId = getUserId(req)
+  const userId = await resolveUserId(req, res)
+  if (!userId) return
   const supabase = getSupabase()
   let events = []
 

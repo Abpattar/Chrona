@@ -4,6 +4,42 @@
     "framework": "vite",
     "rewrites": [
         {
+            "source": "/api/auth/(.*)",
+            "destination": "/api/v4/auth/$1"
+        },
+        {
+            "source": "/api/voice/(.*)",
+            "destination": "/api/v4/voice/$1"
+        },
+        {
+            "source": "/api/repair/(.*)",
+            "destination": "/api/v4/repair/$1"
+        },
+        {
+            "source": "/api/integrations/(.*)",
+            "destination": "/api/v4/integrations/$1"
+        },
+        {
+            "source": "/api/integrations",
+            "destination": "/api/v4/integrations"
+        },
+        {
+            "source": "/api/notifications/(.*)",
+            "destination": "/api/v4/notifications/$1"
+        },
+        {
+            "source": "/api/notifications",
+            "destination": "/api/v4/notifications"
+        },
+        {
+            "source": "/api/calendar/(.*)",
+            "destination": "/api/v4/calendar/$1"
+        },
+        {
+            "source": "/api/schedule/fixed",
+            "destination": "/api/v4/schedule/fixed"
+        },
+        {
             "source": "/api/(.*)",
             "destination": "/api/$1"
         },

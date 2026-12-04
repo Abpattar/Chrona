@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../lib/api'
+import { useAuth } from '../context/AuthContext'
 import dayjs from 'dayjs'
 
 const QUICK_PROMPTS = [
@@ -34,10 +35,11 @@ const QUICK_PROMPTS = [
   },
 ]
 
-function TaskCard({ task, onNavigateMap, onNavigateToday }) {
+function TaskCard({ task, onNavigateMap, onNavigateToday, onStartTimer }) {
   const startDay = task.start_time || task.fixed_start ? dayjs(task.start_time || task.fixed_start) : null
   const endDay = task.end_time || task.fixed_end ? dayjs(task.end_time || task.fixed_end) : (startDay ? startDay.add(task.duration_minutes || 60, 'minute') : null)
   const isImmovable = task.movability === 'immovable' || task.flexibility === false || task.controllability === 'external'
+  const actionLinks = Array.isArray(task.action_links) ? task.action_links : []
 
   return (
     <div
@@ -118,12 +120,35 @@ function TaskCard({ task, onNavigateMap, onNavigateToday }) {
             <span>View Today's Stack</span>
           </button>
         )}
+        {actionLinks.map((al, aIdx) =>
+          al.kind === 'internal_timer' ? (
+            <button
+              key={aIdx}
+              onClick={() => onStartTimer && onStartTimer(task)}
+              className="px-3 py-1.5 rounded-xl text-xs font-semibold tracking-wider text-amber-200 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 transition-all flex items-center gap-1"
+            >
+              <span>⏱️</span>
+              <span>{al.label}</span>
+            </button>
+          ) : (
+            <a
+              key={aIdx}
+              href={al.url}
+              target="_blank"
+              rel="noreferrer"
+              className="px-3 py-1.5 rounded-xl text-xs font-semibold tracking-wider text-emerald-200 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 transition-all flex items-center gap-1"
+            >
+              <span>↗</span>
+              <span>{al.label}</span>
+            </a>
+          )
+        )}
       </div>
     </div>
   )
 }
 
-function MessageBubbleItem({ msg, onNavigateMap, onNavigateToday, onQuickAction }) {
+function MessageBubbleItem({ msg, onNavigateMap, onNavigateToday, onQuickAction, onStartTimer }) {
   const isUser = msg.role === 'user'
   const allTasks = [...(msg.tasks_saved || []), ...(msg.tasks_extracted || [])]
   const uniqueTasks = []
@@ -180,7 +205,21 @@ function MessageBubbleItem({ msg, onNavigateMap, onNavigateToday, onQuickAction 
                 task={task}
                 onNavigateMap={onNavigateMap}
                 onNavigateToday={onNavigateToday}
+                onStartTimer={onStartTimer}
               />
+            ))}
+          </div>
+        )}
+
+        {msg.cronos_repair?.repaired && (
+          <div className="mt-3 p-3 rounded-xl bg-cyan-950/35 border border-cyan-500/30 space-y-1.5">
+            <div className="text-[10px] font-mono uppercase tracking-wider text-cyan-300 font-semibold">
+              🛡️ Cronos Adaptive Day Repair Executed
+            </div>
+            {msg.cronos_repair.changes?.map((ch, idx) => (
+              <div key={idx} className="text-[11px] font-mono text-amber-200">
+                → {ch.title}: {ch.old_display} ➔ {ch.new_display} (Priority P{ch.priority})
+              </div>
             ))}
           </div>
         )}
@@ -280,36 +319,55 @@ function loadStoredMessages() {
 
 export default function Chat() {
   const navigate = useNavigate()
-  const [messages, setMessages] = useState(loadStoredMessages)
+  const { user, setActiveTimerTask } = useAuth()
+  const uid = user?.id || 'default'
+  const msgStorageKey = `${CHAT_MESSAGES_KEY}_${uid}`
+  const sessStorageKey = `${CHAT_SESSION_KEY}_${uid}`
+
+  const [messages, setMessages] = useState(() => {
+    try {
+      const raw = localStorage.getItem(msgStorageKey)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed
+      }
+    } catch {}
+    return [createWelcomeMessage()]
+  })
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [attachedFile, setAttachedFile] = useState(null)
   const [dragActive, setDragActive] = useState(false)
   const [isListening, setIsListening] = useState(false)
-  const [sessionId, setSessionId] = useState(() => localStorage.getItem(CHAT_SESSION_KEY) || `session-${Date.now()}`)
+  const [voiceAutoSend, setVoiceAutoSend] = useState(true)
+  const [interimTranscript, setInterimTranscript] = useState('')
+  const [sessionId, setSessionId] = useState(() => localStorage.getItem(sessStorageKey) || `session-${uid}-${Date.now()}`)
 
   const bottomRef = useRef(null)
   const fileInputRef = useRef(null)
   const speechRecognitionRef = useRef(null)
+  const mediaRecorderRef = useRef(null)
+  const audioChunksRef = useRef([])
+  const handleSendRef = useRef(null)
 
   useEffect(() => {
     try {
-      localStorage.setItem(CHAT_MESSAGES_KEY, JSON.stringify(messages.slice(-80)))
+      localStorage.setItem(msgStorageKey, JSON.stringify(messages.slice(-80)))
     } catch {}
-  }, [messages])
+  }, [messages, msgStorageKey])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, loading])
 
   const handleClearChat = async () => {
-    const freshSession = `session-${Date.now()}`
+    const freshSession = `session-${uid}-${Date.now()}`
     const freshWelcome = [createWelcomeMessage()]
     setMessages(freshWelcome)
     setSessionId(freshSession)
     try {
-      localStorage.setItem(CHAT_MESSAGES_KEY, JSON.stringify(freshWelcome))
-      localStorage.setItem(CHAT_SESSION_KEY, freshSession)
+      localStorage.setItem(msgStorageKey, JSON.stringify(freshWelcome))
+      localStorage.setItem(sessStorageKey, freshSession)
     } catch {}
     api.clearChatHistory(sessionId).catch(() => {})
   }
@@ -328,31 +386,112 @@ export default function Chat() {
     if (e.dataTransfer.files?.[0]) setAttachedFile(e.dataTransfer.files[0])
   }
 
+  const startAudioFallbackRecording = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const recorder = new MediaRecorder(stream)
+      mediaRecorderRef.current = recorder
+      audioChunksRef.current = []
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data)
+      }
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop())
+        setIsListening(false)
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' })
+        if (blob.size < 200) return
+        setLoading(true)
+        try {
+          const res = await api.voiceCommand(blob, sessionId)
+          const userText = res.transcript || 'Voice command'
+          setMessages((prev) => [
+            ...prev,
+            { id: Date.now().toString(), role: 'user', content: `🎤 ${userText}`, timestamp: new Date().toISOString() },
+            {
+              id: (Date.now() + 1).toString(),
+              role: 'assistant',
+              content: res.message || 'Schedule updated from voice command.',
+              timestamp: new Date().toISOString(),
+              tasks_extracted: res.tasks_extracted || [],
+              tasks_saved: res.tasks_saved || [],
+              tasks_cancelled: res.tasks_cancelled || [],
+              repeated_tasks: res.repeated_tasks || [],
+              cronos_repair: res.cronos_repair || null,
+              quick_actions: res.quick_actions || [],
+            },
+          ])
+        } catch (err) {
+          setMessages((prev) => [
+            ...prev,
+            { id: Date.now().toString(), role: 'assistant', content: `Voice error: ${err.message}`, timestamp: new Date().toISOString(), isError: true },
+          ])
+        } finally {
+          setLoading(false)
+        }
+      }
+
+      recorder.start()
+      setIsListening(true)
+    } catch {
+      alert('Microphone permission is required for voice commands.')
+    }
+  }
+
   const toggleSpeech = () => {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!SpeechRecognition) {
-      alert('Speech recognition is not supported in this browser.')
+    if (isListening) {
+      speechRecognitionRef.current?.stop()
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        mediaRecorderRef.current.stop()
+      }
+      setIsListening(false)
+      setInterimTranscript('')
       return
     }
 
-    if (isListening) {
-      speechRecognitionRef.current?.stop()
-      setIsListening(false)
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRecognition) {
+      startAudioFallbackRecording()
       return
     }
 
     const recognition = new SpeechRecognition()
     speechRecognitionRef.current = recognition
     recognition.continuous = false
-    recognition.interimResults = false
+    recognition.interimResults = true
     recognition.lang = 'en-US'
 
-    recognition.onstart = () => setIsListening(true)
-    recognition.onend = () => setIsListening(false)
-    recognition.onerror = () => setIsListening(false)
+    let finalText = ''
+    recognition.onstart = () => {
+      setIsListening(true)
+      setInterimTranscript('')
+    }
+    recognition.onerror = () => {
+      setIsListening(false)
+      setInterimTranscript('')
+    }
     recognition.onresult = (event) => {
-      const transcript = event.results[0][0].transcript
-      setInput((prev) => (prev ? `${prev} ${transcript}` : transcript))
+      let interim = ''
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i]
+        if (res.isFinal) {
+          finalText += (finalText ? ' ' : '') + res[0].transcript
+        } else {
+          interim += res[0].transcript
+        }
+      }
+      setInterimTranscript(interim)
+      if (finalText) {
+        setInput((prev) => (prev ? `${prev} ${finalText}`.trim() : finalText.trim()))
+      }
+    }
+    recognition.onend = () => {
+      setIsListening(false)
+      setInterimTranscript('')
+      const spoken = finalText.trim()
+      if (spoken && voiceAutoSend) {
+        setTimeout(() => handleSendRef.current?.(spoken), 120)
+      }
     }
     recognition.start()
   }
@@ -401,6 +540,7 @@ export default function Chat() {
         tasks_saved: result.tasks_saved || [],
         tasks_cancelled: result.tasks_cancelled || [],
         repeated_tasks: result.repeated_tasks || [],
+        cronos_repair: result.cronos_repair || null,
         clarification_needed: result.clarification_needed,
         schedule_trigger: result.schedule_trigger,
         decomposition: result.decomposition,
@@ -421,7 +561,9 @@ export default function Chat() {
     } finally {
       setLoading(false)
     }
-  }, [input, attachedFile, loading, sessionId])
+  }, [input, attachedFile, loading, sessionId, messages])
+
+  handleSendRef.current = handleSend
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -464,6 +606,7 @@ export default function Chat() {
             msg={m}
             onNavigateMap={() => navigate('/calendar')}
             onNavigateToday={() => navigate('/dashboard')}
+            onStartTimer={(t) => setActiveTimerTask(t)}
           />
         ))}
 
@@ -528,6 +671,21 @@ export default function Chat() {
 
       {/* Floating Bottom Input Dock */}
       <div className="flex-none p-2 sm:p-3 max-w-3xl mx-auto w-full">
+        {isListening && (
+          <div className="mb-1.5 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-xs font-mono text-amber-200 animate-fade-in">
+            <span className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
+              {interimTranscript ? `Hearing: "${interimTranscript}"` : 'Listening naturally — speak your tasks, times & priorities...'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setVoiceAutoSend((v) => !v)}
+              className="text-[10px] px-2 py-0.5 rounded bg-white/[0.06] border border-amber-500/30"
+            >
+              Auto-Send: {voiceAutoSend ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        )}
         {attachedFile && (
           <div className="mb-1.5 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-white/[0.05] border border-slate-600/40 text-slate-200 text-[11px] font-mono shadow-sm animate-fade-in">
             <span>📄</span>

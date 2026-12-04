@@ -1,6 +1,6 @@
 import {
   setCors,
-  getUserId,
+  resolveUserId,
   getTimezoneContext,
   getSupabase,
   callGemini,
@@ -9,6 +9,8 @@ import {
   buildChatAgentPrompt,
   executeScheduleOperations,
   saveExtractedTasks,
+  runCronosRepairJS,
+  getUserMeta,
 } from './_lib/chrona.js'
 
 export default async function handler(req, res) {
@@ -37,7 +39,8 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Message is required', detail: 'Message is required' })
   }
 
-  const userId = getUserId(req)
+  const userId = await resolveUserId(req, res)
+  if (!userId) return
   const tzCtx = getTimezoneContext(req, body)
   const supabase = getSupabase()
   const history = Array.isArray(body.history)
@@ -83,10 +86,32 @@ export default async function handler(req, res) {
       tzCtx
     )
 
+    // 5b. Run Cronos Adaptive Day Repair if any newly saved fixed/external task collides with existing flexible tasks
+    let cronosRepair = null
+    for (const st of savedTasks) {
+      if (st.flexibility === false || ['meeting', 'exam', 'appointment', 'class', 'family'].includes(st.task_type)) {
+        const latestItems = await fetchRawActiveScheduleItems(supabase, userId)
+        const meta = await getUserMeta(supabase, userId)
+        const rep = await runCronosRepairJS(supabase, userId, latestItems, st, tzCtx, {
+          wakeTime: meta.wake_time || '07:30',
+          sleepTime: meta.sleep_time || '23:00',
+          autoApply: true,
+          notify: true,
+        })
+        if (rep?.repaired) {
+          cronosRepair = rep
+          break
+        }
+      }
+    }
+
     const allDisplayTasks = [...updatedTasks, ...completedTasks, ...savedTasks]
     const displayCancelled = deduplicateScheduleItems(cancelledTasks, tzCtx.offsetMinutes)
 
     let replyMessage = parsed?.message || ''
+    if (cronosRepair?.explanation) {
+      replyMessage = `${replyMessage ? replyMessage + '\n\n' : ''}${cronosRepair.explanation}`
+    }
     let action = 'chat'
 
     if (displayCancelled.length > 0 && updatedTasks.length === 0 && savedTasks.length === 0) {
@@ -127,6 +152,7 @@ export default async function handler(req, res) {
       clarification_needed: parsed?.clarification_needed || null,
       schedule_trigger:
         allDisplayTasks.length > 0 || displayCancelled.length > 0,
+      cronos_repair: cronosRepair,
       quick_actions: [],
     })
   } catch (err) {

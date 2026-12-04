@@ -3,7 +3,7 @@ import path from 'path'
 import { IncomingForm } from 'formidable'
 import {
   setCors,
-  getUserId,
+  resolveUserId,
   getTimezoneContext,
   getSupabase,
   callGemini,
@@ -64,7 +64,8 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed', detail: 'HTTP 405: Use POST' })
   }
 
-  const userId = getUserId(req)
+  const userId = await resolveUserId(req, res)
+  if (!userId) return
   const tzCtx = getTimezoneContext(req)
   const supabase = getSupabase()
   let tempPath = null

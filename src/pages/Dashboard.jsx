@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../lib/api'
+import { useAuth } from '../context/AuthContext'
 import CardStack from '../components/CardStack'
 import dayjs from 'dayjs'
 import relativeTime from 'dayjs/plugin/relativeTime'
@@ -38,6 +39,7 @@ function getStakeBadge(item) {
 
 export default function Dashboard() {
   const navigate = useNavigate()
+  const { setActiveTimerTask } = useAuth()
   const [ctx, setCtx] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -69,7 +71,20 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchContext()
+    const onUpdated = () => fetchContext()
+    window.addEventListener('chrona-schedule-updated', onUpdated)
+    return () => window.removeEventListener('chrona-schedule-updated', onUpdated)
   }, [fetchContext])
+
+  const handleCronosRepairDay = async () => {
+    try {
+      const res = await api.cronosRepair({ auto_apply: true, notify: true })
+      showNotif(res.repaired ? `Cronos repaired ${res.conflicts_detected} conflict(s) ⚡` : 'Schedule has zero conflicts ✓')
+      fetchContext()
+    } catch (e) {
+      showNotif(e.message, 'error')
+    }
+  }
 
   const handleComplete = async (taskId) => {
     try {
@@ -216,6 +231,15 @@ export default function Dashboard() {
           )}
 
           <button
+            onClick={handleCronosRepairDay}
+            title="Run Cronos Adaptive Day Repair"
+            className="px-2.5 py-1 rounded-lg text-xs font-semibold text-amber-200 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition-all flex items-center gap-1"
+          >
+            <span>🛡️</span>
+            <span className="hidden sm:inline">Repair</span>
+          </button>
+
+          <button
             onClick={() => navigate('/chat')}
             className="px-2.5 sm:px-3 py-1 rounded-lg text-xs font-semibold text-white bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 shadow-[0_0_12px_rgba(56,189,248,0.25)] transition-all flex items-center gap-1 active:scale-95"
           >
@@ -292,6 +316,13 @@ export default function Dashboard() {
                     </span>
 
                     <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => setActiveTimerTask(item)}
+                        title="Start Focus Timer"
+                        className="px-1.5 py-0.5 rounded text-[10px] text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 transition-all"
+                      >
+                        ⏱️
+                      </button>
                       <button
                         onClick={() => handleComplete(item.id)}
                         className="px-2 py-0.5 rounded text-[10px] font-semibold text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-all"

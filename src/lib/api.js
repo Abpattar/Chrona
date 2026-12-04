@@ -1,10 +1,51 @@
 /**
- * Chrona API Client — v2
- * Connects to the Python FastAPI backend at VITE_API_URL (default: http://localhost:8000)
+ * Chrona API Client — v3
+ * Supports authenticated multi-user JWT isolation, Voice-first commands,
+ * Cronos Adaptive Day Repair, Calendar/Free-App Integrations, and Phone Notifications.
  */
 
-// Default user ID for single-user mode (no auth yet)
 export const TEST_USER_ID = '00000000-0000-0000-0000-000000000001'
+const AUTH_TOKEN_KEY = 'chrona_auth_token_v1'
+const AUTH_REFRESH_KEY = 'chrona_auth_refresh_v1'
+const AUTH_USER_KEY = 'chrona_auth_user_v1'
+
+export function getAuthToken() {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function getAuthUser() {
+  try {
+    const raw = localStorage.getItem(AUTH_USER_KEY)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+export function getCurrentUserId() {
+  const u = getAuthUser()
+  return u?.id || TEST_USER_ID
+}
+
+export function setAuthSession(data) {
+  try {
+    if (data?.access_token) localStorage.setItem(AUTH_TOKEN_KEY, data.access_token)
+    if (data?.refresh_token) localStorage.setItem(AUTH_REFRESH_KEY, data.refresh_token)
+    if (data?.user) localStorage.setItem(AUTH_USER_KEY, JSON.stringify(data.user))
+  } catch {}
+}
+
+export function clearAuthSession() {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_KEY)
+    localStorage.removeItem(AUTH_REFRESH_KEY)
+    localStorage.removeItem(AUTH_USER_KEY)
+  } catch {}
+}
 
 export function getClientTimezone() {
   try {
@@ -16,7 +57,7 @@ export function getClientTimezone() {
 
 export function getClientTimezoneOffset() {
   try {
-    return String(-new Date().getTimezoneOffset()) // in minutes, e.g. "330" for IST
+    return String(-new Date().getTimezoneOffset())
   } catch {
     return '330'
   }
@@ -28,7 +69,21 @@ export const API_BASE = rawApiUrl
   ? normalizedApiUrl
   : (import.meta.env.PROD ? '' : 'http://localhost:8000')
 
-const TIMEOUT = 45000  // 45 seconds for AI calls
+const TIMEOUT = 45000
+
+function buildAuthHeaders(extra = {}) {
+  const token = getAuthToken()
+  const headers = {
+    'X-User-ID': getCurrentUserId(),
+    'X-Timezone': getClientTimezone(),
+    'X-Timezone-Offset': getClientTimezoneOffset(),
+    ...extra,
+  }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+  return headers
+}
 
 async function request(endpoint, options = {}) {
   const controller = new AbortController()
@@ -36,13 +91,10 @@ async function request(endpoint, options = {}) {
 
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, {
-      headers: {
+      headers: buildAuthHeaders({
         'Content-Type': 'application/json',
-        'X-User-ID': TEST_USER_ID,
-        'X-Timezone': getClientTimezone(),
-        'X-Timezone-Offset': getClientTimezoneOffset(),
         ...options.headers,
-      },
+      }),
       signal: controller.signal,
       ...options,
     })
@@ -52,6 +104,10 @@ async function request(endpoint, options = {}) {
     const contentType = response.headers.get('content-type') || ''
     if (contentType.includes('text/html')) {
       throw new Error(`API endpoint ${endpoint} returned HTML (server route unavailable)`)
+    }
+
+    if (response.status === 401 && getAuthToken()) {
+      clearAuthSession()
     }
 
     if (!response.ok) {
@@ -67,7 +123,6 @@ async function request(endpoint, options = {}) {
   }
 }
 
-/** Multipart file upload — no Content-Type override (let browser set boundary) */
 async function uploadRequest(endpoint, formData) {
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), TIMEOUT)
@@ -75,11 +130,7 @@ async function uploadRequest(endpoint, formData) {
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, {
       method: 'POST',
-      headers: {
-        'X-User-ID': TEST_USER_ID,
-        'X-Timezone': getClientTimezone(),
-        'X-Timezone-Offset': getClientTimezoneOffset(),
-      },
+      headers: buildAuthHeaders(),
       body: formData,
       signal: controller.signal,
     })
@@ -104,17 +155,55 @@ export const api = {
   // ── Health ──────────────────────────────────────────────
   health: () => request('/api/health'),
 
+  // ── Accounts & Auth ─────────────────────────────────────
+  signup: async (email, password, fullName = '') => {
+    const res = await request('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify({
+        email,
+        password,
+        full_name: fullName,
+        timezone: getClientTimezone(),
+      }),
+    })
+    setAuthSession(res)
+    return res
+  },
+
+  login: async (email, password) => {
+    const res = await request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    })
+    setAuthSession(res)
+    return res
+  },
+
+  logout: async () => {
+    try {
+      await request('/api/auth/logout', { method: 'POST' })
+    } catch {}
+    clearAuthSession()
+  },
+
+  me: () => request('/api/auth/me'),
+
+  updateMe: (data) => request('/api/auth/me', {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  }),
+
   // ── Onboarding ──────────────────────────────────────────
   onboarding: (data) => request('/api/onboarding', {
     method: 'POST',
-    body: JSON.stringify({ user_id: TEST_USER_ID, ...data }),
+    body: JSON.stringify({ user_id: getCurrentUserId(), ...data }),
   }),
 
   // ── Chat / Natural Language ──────────────────────────────
   chat: (message, sessionId = null, context = null, history = []) => request('/api/chat', {
     method: 'POST',
     body: JSON.stringify({
-      user_id: TEST_USER_ID,
+      user_id: getCurrentUserId(),
       message,
       session_id: sessionId,
       timezone: getClientTimezone(),
@@ -131,6 +220,20 @@ export const api = {
     method: 'DELETE',
   }),
 
+  // ── Voice-First Audio ────────────────────────────────────
+  voiceTranscribe: (blob, filename = 'voice.webm') => {
+    const fd = new FormData()
+    fd.append('file', blob, filename)
+    return uploadRequest('/api/voice/transcribe', fd)
+  },
+
+  voiceCommand: (blob, sessionId = null, filename = 'voice.webm') => {
+    const fd = new FormData()
+    fd.append('file', blob, filename)
+    if (sessionId) fd.append('session_id', sessionId)
+    return uploadRequest('/api/voice/command', fd)
+  },
+
   // ── Process Event (file/text extraction) ─────────────────
   processEvent: (textOrFormData) => {
     if (typeof textOrFormData === 'string') {
@@ -146,7 +249,7 @@ export const api = {
   decompose: (title, description, deadline, priority = 3) => request('/api/decompose', {
     method: 'POST',
     body: JSON.stringify({
-      user_id: TEST_USER_ID,
+      user_id: getCurrentUserId(),
       title,
       description,
       deadline,
@@ -159,7 +262,7 @@ export const api = {
     request('/api/schedule/generate', {
       method: 'POST',
       body: JSON.stringify({
-        user_id: TEST_USER_ID,
+        user_id: getCurrentUserId(),
         start_date: startDate,
         end_date: endDate,
         force,
@@ -169,7 +272,7 @@ export const api = {
   scheduleAccept: (version, scheduledItems) => request('/api/schedule/accept', {
     method: 'POST',
     body: JSON.stringify({
-      user_id: TEST_USER_ID,
+      user_id: getCurrentUserId(),
       version,
       scheduled_items: scheduledItems,
     }),
@@ -177,8 +280,8 @@ export const api = {
 
   scheduleItems: async (start = null, end = null, status = null) => {
     const params = new URLSearchParams()
-    if (start)  params.set('start', start)
-    if (end)    params.set('end', end)
+    if (start) params.set('start', start)
+    if (end) params.set('end', end)
     if (status) params.set('status', status)
     const qs = params.toString()
     try {
@@ -192,12 +295,12 @@ export const api = {
 
   scheduleFixedCreate: (data) => request('/api/schedule/fixed', {
     method: 'POST',
-    body: JSON.stringify({ user_id: TEST_USER_ID, ...data }),
+    body: JSON.stringify({ user_id: getCurrentUserId(), ...data }),
   }),
 
   overrideBreak: (data) => request('/api/schedule/override-break', {
     method: 'POST',
-    body: JSON.stringify({ user_id: TEST_USER_ID, ...data }),
+    body: JSON.stringify({ user_id: getCurrentUserId(), ...data }),
   }),
 
   explainSchedule: (taskId) => request(`/api/schedule/explain/${taskId}`),
@@ -205,7 +308,7 @@ export const api = {
   executeAgent: (taskId, action = null, instructions = null) => request('/api/agents/execute', {
     method: 'POST',
     body: JSON.stringify({
-      user_id: TEST_USER_ID,
+      user_id: getCurrentUserId(),
       task_id: taskId,
       action,
       instructions,
@@ -228,7 +331,7 @@ export const api = {
   freeSlots: (start = null, end = null) => {
     const params = new URLSearchParams()
     if (start) params.set('start', start)
-    if (end)   params.set('end', end)
+    if (end) params.set('end', end)
     const qs = params.toString()
     return request(`/api/schedule/free-slots${qs ? '?' + qs : ''}`)
   },
@@ -238,7 +341,7 @@ export const api = {
     request('/api/tasks/complete', {
       method: 'POST',
       body: JSON.stringify({
-        user_id: TEST_USER_ID,
+        user_id: getCurrentUserId(),
         task_id: taskId,
         actual_duration_minutes: actualDurationMinutes,
         note,
@@ -248,31 +351,29 @@ export const api = {
   skipTask: (taskId, note = null) => request('/api/tasks/skip', {
     method: 'POST',
     body: JSON.stringify({
-      user_id: TEST_USER_ID,
+      user_id: getCurrentUserId(),
       task_id: taskId,
       note,
     }),
   }),
 
-  // ── Auto Reschedule ────────────────────────────────────────
+  // ── Auto Reschedule & Cronos Adaptive Repair ─────────────
   autoReschedule: (taskId = null, allUnplaced = false) =>
     request('/api/schedule/auto-reschedule', {
       method: 'POST',
       body: JSON.stringify({
-        user_id: TEST_USER_ID,
+        user_id: getCurrentUserId(),
         task_id: taskId,
         all_unplaced: allUnplaced,
       }),
     }),
 
-  // ── Chat with Upload ──────────────────────────────────────
   chatUpload: (formData) => uploadRequest('/api/chat/upload', formData),
 
-  // ── Repair ───────────────────────────────────────────────
   repairPropose: (disruptedTaskId, reason = null) => request('/api/repair/propose', {
     method: 'POST',
     body: JSON.stringify({
-      user_id: TEST_USER_ID,
+      user_id: getCurrentUserId(),
       disrupted_task_id: disruptedTaskId,
       reason,
     }),
@@ -281,10 +382,85 @@ export const api = {
   repairApply: (proposal) => request('/api/repair/apply', {
     method: 'POST',
     body: JSON.stringify({
-      user_id: TEST_USER_ID,
+      user_id: getCurrentUserId(),
       proposal,
     }),
   }),
+
+  cronosRepair: (payload = {}) => request('/api/repair/cronos', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }),
+
+  repairLogs: () => request('/api/repair/logs'),
+
+  // ── Real-World Calendar & Free App Integrations ───────────
+  integrations: () => request('/api/integrations'),
+
+  googleAuthUrl: () => request('/api/integrations/google/auth-url'),
+
+  googleSync: () => request('/api/integrations/google/sync', { method: 'POST' }),
+
+  icsConnect: (feedUrl, displayName = 'External Calendar (ICS)') =>
+    request('/api/integrations/ics/connect', {
+      method: 'POST',
+      body: JSON.stringify({ feed_url: feedUrl, display_name: displayName }),
+    }),
+
+  icsSync: () => request('/api/integrations/ics/sync', { method: 'POST' }),
+
+  icsUpload: (formData) => uploadRequest('/api/integrations/ics/upload', formData),
+
+  todoistConnect: (apiToken) =>
+    request('/api/integrations/todoist/connect', {
+      method: 'POST',
+      body: JSON.stringify({ api_token: apiToken }),
+    }),
+
+  todoistSync: () => request('/api/integrations/todoist/sync', { method: 'POST' }),
+
+  webhookConnect: (webhookUrl, displayName = 'Webhook / ntfy.sh') =>
+    request('/api/integrations/webhook/connect', {
+      method: 'POST',
+      body: JSON.stringify({ webhook_url: webhookUrl, display_name: displayName }),
+    }),
+
+  deliveryParse: (text, autoSave = true) =>
+    request('/api/integrations/delivery/parse', {
+      method: 'POST',
+      body: JSON.stringify({ text, auto_save: autoSave }),
+    }),
+
+  disconnectIntegration: (provider) =>
+    request(`/api/integrations/${encodeURIComponent(provider)}`, { method: 'DELETE' }),
+
+  // ── Phone Verification & Notifications ────────────────────
+  notificationCapabilities: () => request('/api/notifications/capabilities'),
+
+  phoneStart: (phoneNumber, channel = 'whatsapp') =>
+    request('/api/notifications/phone/start', {
+      method: 'POST',
+      body: JSON.stringify({ phone_number: phoneNumber, channel }),
+    }),
+
+  phoneVerify: (code, phoneNumber = null) =>
+    request('/api/notifications/phone/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code, phone_number: phoneNumber }),
+    }),
+
+  notifications: (limit = 30) => request(`/api/notifications?limit=${limit}`),
+
+  markNotificationsRead: (notificationId = null) =>
+    request(`/api/notifications/read${notificationId ? `?notification_id=${encodeURIComponent(notificationId)}` : ''}`, {
+      method: 'POST',
+    }),
+
+  testNotification: (payload = {}) =>
+    request('/api/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // ── Behavior ──────────────────────────────────────────────
   behaviorProfile: () => request('/api/behavior/profile'),
@@ -293,7 +469,7 @@ export const api = {
     request('/api/behavior/update', {
       method: 'POST',
       body: JSON.stringify({
-        user_id: TEST_USER_ID,
+        user_id: getCurrentUserId(),
         task_id: taskId,
         signal,
         actual_start: actualStart,
@@ -317,10 +493,8 @@ export const api = {
     }
   },
 
-  // ── Projects ──────────────────────────────────────────────
   projects: () => request('/api/projects'),
 
-  // ── Events ────────────────────────────────────────────────
   events: async () => {
     try {
       const res = await request('/api/events')
@@ -331,9 +505,8 @@ export const api = {
     return { events: [] }
   },
 
-  // ── Legacy command ────────────────────────────────────────
   command: (command) => request('/api/command', {
     method: 'POST',
-    body: JSON.stringify({ user_id: TEST_USER_ID, command }),
+    body: JSON.stringify({ user_id: getCurrentUserId(), command }),
   }),
 }

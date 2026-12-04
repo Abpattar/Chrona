@@ -52,7 +52,40 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'), override=True
 
 from ai_router import AIRouter
 from scheduling.transitions import compute_dynamic_transitions, compute_pair_transition
+from scheduling.cronos_repair import run_cronos_day_repair, is_fixed_commitment
 from agents.parser import EXTRACTION_PROMPT as MULTIMODAL_EXTRACTION_PROMPT
+from voice import transcribe_audio_bytes
+from notifications import (
+    get_provider_capabilities,
+    start_phone_verification,
+    confirm_phone_verification,
+    send_user_notification,
+)
+from db.local_store import (
+    list_notifications,
+    mark_notification_read,
+    list_repair_logs,
+    upsert_integration,
+    get_integration,
+    list_integrations,
+    delete_integration,
+    get_user_by_ics_token,
+    get_or_create_user_meta,
+    update_user_meta,
+)
+from integrations import (
+    get_task_action_links,
+    parse_delivery_or_order_text,
+    parse_ics_content,
+    generate_user_ics_feed,
+    get_google_oauth_status,
+    build_google_auth_url,
+    exchange_google_code,
+    fetch_google_calendar_events,
+    push_item_to_google_calendar,
+    sync_external_events_to_chrona,
+    sync_todoist_tasks,
+)
 
 router = AIRouter()
 
@@ -215,6 +248,8 @@ def sb_get(table: str, params: dict = None, service: bool = False) -> Any:
                 e_dt = _parse_dt(it["end_time"])
                 if s_dt and e_dt:
                     it["duration_minutes"] = max(15, int((e_dt - s_dt).total_seconds() / 60))
+            if table == "schedule_items" and "action_links" not in it and it.get("title"):
+                it["action_links"] = get_task_action_links(it)
         return MockResponse(remote_items, 200)
 
     # In-memory fallback if remote returned empty or failed
@@ -246,13 +281,15 @@ def sb_get(table: str, params: dict = None, service: bool = False) -> Any:
         if limit_val is not None and limit_val > 0:
             items = items[:limit_val]
 
-    # Ensure duration_minutes is present on all in-memory items
+    # Ensure duration_minutes and action_links on all in-memory items
     for it in items:
         if "duration_minutes" not in it and it.get("start_time") and it.get("end_time"):
             s_dt = _parse_dt(it["start_time"])
             e_dt = _parse_dt(it["end_time"])
             if s_dt and e_dt:
                 it["duration_minutes"] = max(15, int((e_dt - s_dt).total_seconds() / 60))
+        if table == "schedule_items" and "action_links" not in it and it.get("title"):
+            it["action_links"] = get_task_action_links(it)
 
     return MockResponse(items, 200)
 
@@ -333,21 +370,22 @@ def sb_patch(table: str, data: dict, params: dict, service: bool = True) -> Any:
     except Exception:
         pass
 
-    # In-memory patch
+    # In-memory patch (strictly scoped by all params including user_id)
     table_items = _in_memory_db.setdefault(table, [])
-    item_id = params.get("id", "").replace("eq.", "")
     updated = []
     for item in table_items:
-        if not item_id or item.get("id") == item_id:
+        if not params or all(_eval_in_memory_filter(item, k, v) for k, v in params.items()):
             item.update(data)
             updated.append(item)
     return MockResponse(updated, 200)
 
 def sb_delete(table: str, params: dict, service: bool = True) -> Any:
-    item_id = params.get("id", "").replace("eq.", "") if params else ""
-    if item_id:
-        _in_memory_db[table] = [i for i in _in_memory_db.get(table, []) if i.get("id") != item_id]
-    elif not params or "id" not in params:
+    if params:
+        _in_memory_db[table] = [
+            i for i in _in_memory_db.get(table, [])
+            if not all(_eval_in_memory_filter(i, k, v) for k, v in params.items())
+        ]
+    else:
         _in_memory_db[table] = []
     try:
         resp = requests.delete(f"{SUPABASE_URL}/rest/v1/{table}", headers=_sb_headers(service), params=params, timeout=2)
@@ -522,18 +560,18 @@ def _ai_json(prompt: str, system: str = None, role: str = "chat", prefer_gemini:
 # ==============================
 
 class AutoRescheduleRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     task_id: Optional[str] = None
     all_unplaced: bool = False
 
 class AgentExecuteRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     task_id: str
     action: str = "study_guide"  # "research" | "study_guide" | "summary" | "checklist"
     instructions: Optional[str] = None
 
 class OnboardingRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     productive_time: str  # morning, afternoon, evening, night
     work_type: str         # student, professional, freelancer, other
     task_preference: str   # one_long, multiple_short, flexible
@@ -543,7 +581,7 @@ class OnboardingRequest(BaseModel):
     timezone: Optional[str] = "UTC"
 
 class ChatRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     message: str
     session_id: Optional[str] = None
     context: Optional[dict] = None
@@ -552,13 +590,13 @@ class ChatRequest(BaseModel):
     client_time: Optional[str] = None
 
 class ScheduleGenerateRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     start_date: Optional[str] = None  # ISO date, defaults to today
     end_date: Optional[str] = None    # ISO date, defaults to 7 days out
     force: bool = False
 
 class ScheduleAcceptRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     version: str
     scheduled_items: List[dict]
 
@@ -576,7 +614,7 @@ class TaskCreate(BaseModel):
     project_id: Optional[str] = None
 
 class FixedCommitmentCreate(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     title: str
     start_time: datetime
     end_time: datetime
@@ -584,7 +622,7 @@ class FixedCommitmentCreate(BaseModel):
     recurrence_days: Optional[List[int]] = None  # 0=Mon, 6=Sun
 
 class BehaviorUpdateRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     task_id: str
     signal: str  # completed_on_time, skipped, delayed, rescheduled
     actual_start: Optional[str] = None
@@ -592,42 +630,72 @@ class BehaviorUpdateRequest(BaseModel):
     metadata: Optional[dict] = None
 
 class RepairProposeRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     disrupted_task_id: str
     reason: Optional[str] = None  # e.g. "missed", "conflict", "user_requested"
 
 class RepairApplyRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     proposal: dict  # from /api/repair/propose
 
 class TaskCompleteRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     task_id: str
     actual_duration_minutes: Optional[int] = None
     note: Optional[str] = None
 
 class ProjectCreate(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     title: str
     description: Optional[str] = None
     deadline: Optional[datetime] = None
     priority: int = 3
 
+class AuthSignupRequest(BaseModel):
+    email: str
+    password: str
+    full_name: Optional[str] = ""
+    timezone: Optional[str] = "Asia/Kolkata"
+
+class AuthLoginRequest(BaseModel):
+    email: str
+    password: str
+
+class AuthRefreshRequest(BaseModel):
+    refresh_token: str
+
+class UserProfileUpdateRequest(BaseModel):
+    full_name: Optional[str] = None
+    timezone: Optional[str] = None
+    wake_time: Optional[str] = None
+    sleep_time: Optional[str] = None
+    whatsapp_opt_in: Optional[bool] = None
+    sms_opt_in: Optional[bool] = None
+    notification_channel: Optional[str] = None
+
 # ==============================
 # AUTH DEPENDENCY
 # ==============================
 
+from auth import (
+    signup_user,
+    login_user,
+    refresh_user_token,
+    resolve_user_from_request,
+    get_or_create_user_meta,
+    update_user_meta,
+)
+
 async def get_user_id(request: Request) -> str:
     """
-    Extract user_id from request.
-    Priority: X-User-ID header > Authorization Bearer (future JWT) > default
-    In production: validate JWT and extract sub claim.
+    Extract and verify authenticated user_id from Authorization: Bearer <jwt>.
+    Falls back to X-User-ID only during automated tests or explicit non-strict dev mode.
     """
-    uid = request.headers.get("X-User-ID")
-    if uid:
-        return uid
-    # Default for single-user mode (dev/demo)
-    return "00000000-0000-0000-0000-000000000001"
+    return resolve_user_from_request(request, require_auth=False)
+
+async def require_auth_user(request: Request) -> str:
+    """Strictly require a verified Bearer JWT token."""
+    return resolve_user_from_request(request, require_auth=True)
 
 # ==============================
 # BEHAVIOR PROFILE HELPERS
@@ -830,23 +898,40 @@ def calculate_recovery_buffer_minutes(preceding_task: dict, succeeding_task: dic
     """
     if not succeeding_task:
         return 15
-    cache_key = (
-        (preceding_task.get("title") or "").strip().lower(),
-        (succeeding_task.get("title") or "").strip().lower()
+    if succeeding_task.get("strict_time") or succeeding_task.get("skip_recovery_buffer"):
+        return 0
+
+    p_title = (preceding_task.get("title") or "").strip().lower()
+    p_type = (preceding_task.get("task_type") or "").strip().lower()
+    s_title = (succeeding_task.get("title") or "").strip().lower()
+    s_type = (succeeding_task.get("task_type") or "").strip().lower()
+    is_study = any(k in p_title for k in ["study", "prep", "prepare", "revision", "revise", "homework"]) or p_type == "study"
+    is_stressful_exam = not is_study and (
+        p_type in ["exam", "interview"] or any(k in p_title for k in ["exam", "midterm", "final", "interview"])
     )
+
+    cache_key = (p_title, s_title)
     if cache_key in _transition_cache:
-        t = _transition_cache[cache_key]
+        t = dict(_transition_cache[cache_key])
     else:
         t = compute_pair_transition(preceding_task, succeeding_task, router=router)
         _transition_cache[cache_key] = t
 
+    buf = int(t.get("buffer_minutes", 15))
     reason = t.get("reason")
+
+    # Enforce Chrona's 35-minute cognitive recovery break after stressful exams/interviews
+    if is_stressful_exam:
+        if buf < 35 or (s_type in ["social", "task", "meal", ""] and buf > 35 and "travel" not in (reason or "").lower()):
+            buf = 35
+            reason = reason or "35-minute cognitive decompression break after stressful exam."
+
     if reason:
         if isinstance(succeeding_task, dict):
             succeeding_task["transition_reason"] = reason
         if isinstance(preceding_task, dict):
             preceding_task["post_transition_reason"] = reason
-    return int(t.get("buffer_minutes", 15))
+    return buf
 
 def check_upcoming_exam_context(subject_or_title: str, user_text: str = "", existing_items: list = None) -> dict:
     """
@@ -1007,6 +1092,18 @@ def infer_task_properties(task_dict: dict, user_text: str = "", existing_items: 
     ]
     is_social = any(k in title for k in social_keywords) and not is_family
 
+    # 9. Scheduled / Unexpected Meetings (External / Immovable)
+    meeting_keywords = ["meeting", "standup", "sync", "client call", "team call", "briefing"]
+    is_meeting = (any(k in title for k in meeting_keywords) or task_type == "meeting") and not is_social
+
+    # 10. Assignments / Submissions (Personal / Negotiable High Priority)
+    assignment_keywords = ["assignment", "homework", "submission", "report", "lab report", "coursework"]
+    is_assignment = (any(k in title for k in assignment_keywords) or task_type == "assignment") and not is_actual_exam
+
+    # 11. Errands / Groceries / Deliveries (Personal / Fluid)
+    errand_keywords = ["groceries", "grocery", "shopping", "errand", "laundry", "amazon", "package", "parcel", "delivery", "buy "]
+    is_errand = any(k in title for k in errand_keywords) or task_type in ["errand", "delivery"]
+
     res = dict(task_dict)
 
     if task_dict.get("strict_time") or task_dict.get("skip_recovery_buffer") or is_strict_time:
@@ -1018,6 +1115,11 @@ def infer_task_properties(task_dict: dict, user_text: str = "", existing_items: 
         res["controllability"] = "external"
         res["task_type"] = "exam"
         res["priority"] = 1
+        res["flexibility"] = False
+    elif is_meeting:
+        res["controllability"] = "external"
+        res["task_type"] = "meeting"
+        res["priority"] = 1 if ("unexpected" in combined_text or "urgent" in combined_text or "important" in combined_text) else 2
         res["flexibility"] = False
     elif is_family:
         res["controllability"] = "external"
@@ -1039,6 +1141,11 @@ def infer_task_properties(task_dict: dict, user_text: str = "", existing_items: 
         res["task_type"] = "class"
         res["priority"] = 1
         res["flexibility"] = False
+    elif is_assignment:
+        res["controllability"] = "personal"
+        res["task_type"] = "assignment"
+        res["priority"] = 2
+        res["flexibility"] = True
     elif is_study:
         res["controllability"] = "personal"
         res["task_type"] = "study"
@@ -1054,6 +1161,11 @@ def infer_task_properties(task_dict: dict, user_text: str = "", existing_items: 
     elif is_workout:
         res["controllability"] = "personal"
         res["task_type"] = "workout"
+        res["priority"] = 2 if explicit_high_prio else 3
+        res["flexibility"] = True
+    elif is_errand:
+        res["controllability"] = "personal"
+        res["task_type"] = "errand"
         res["priority"] = 2 if explicit_high_prio else 3
         res["flexibility"] = True
     elif is_social:
@@ -1567,11 +1679,54 @@ def resolve_and_save_schedule_item(user_id: str, task_data: dict, in_flight_item
 
     s_dt = _parse_dt(raw_start, user_tz) if raw_start else None
 
-    # If still no start_time, assign a scheduled daytime slot so database NOT NULL constraint is satisfied
+    # If still no start_time, intelligently pick an open conflict-free slot on target day (or next 7 days)
     if not s_dt:
         now_local = datetime.now(tz)
-        tomorrow_9am = (now_local + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
-        s_dt = tomorrow_9am
+        target_day = now_local.date()
+        dl_dt = _parse_dt(task_data.get("deadline"), user_tz) if task_data.get("deadline") else None
+        if "day after tomorrow" in (user_text or "").lower():
+            target_day = now_local.date() + timedelta(days=2)
+        elif "tomorrow" in (user_text or "").lower():
+            target_day = now_local.date() + timedelta(days=1)
+        elif dl_dt and dl_dt.astimezone(tz).date() > now_local.date():
+            # Schedule before deadline (on day before or today/tomorrow)
+            if (dl_dt.astimezone(tz).date() - now_local.date()).days == 1:
+                target_day = now_local.date() + timedelta(days=1)
+
+        from scheduling.cronos_repair import compute_day_free_slots
+        placed_auto = None
+        for d_off in range(0, 7):
+            cand_date = target_day + timedelta(days=d_off)
+            day_free = compute_day_free_slots(
+                cand_date,
+                combined_existing,
+                wake_time="08:00",
+                sleep_time="22:00",
+                user_tz=tz,
+                min_minutes=dur,
+            )
+            min_start_utc = _now_utc() + timedelta(minutes=10)
+            for fs in day_free:
+                s_cand = max(fs["start"], min_start_utc) if cand_date == now_local.date() else fs["start"]
+                # Round up to next 15-min boundary
+                rem_m = s_cand.minute % 15
+                if rem_m:
+                    s_cand = (s_cand + timedelta(minutes=15 - rem_m)).replace(second=0, microsecond=0)
+                if (fs["end"] - s_cand).total_seconds() / 60 >= dur:
+                    # Leave 15m breathing room after previous item when possible
+                    if s_cand == fs["start"] and (fs["end"] - s_cand).total_seconds() / 60 >= dur + 15:
+                        s_cand = s_cand + timedelta(minutes=15)
+                    placed_auto = (s_cand, s_cand + timedelta(minutes=dur))
+                    break
+            if placed_auto:
+                break
+
+        if placed_auto:
+            s_dt, e_dt_auto = placed_auto
+            if not task_data.get("fixed_end") and not task_data.get("end_time"):
+                task_data = {**task_data, "end_time": e_dt_auto.isoformat()}
+        else:
+            s_dt = (now_local + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
 
     item["start_time"] = _ensure_utc(s_dt, user_tz).isoformat()
     raw_end = task_data.get("fixed_end") or task_data.get("end_time")
@@ -1606,11 +1761,13 @@ def resolve_and_save_schedule_item(user_id: str, task_data: dict, in_flight_item
         item["start_time"] = cur_dt.astimezone(timezone.utc).isoformat()
         item["end_time"] = (cur_dt + timedelta(minutes=dur)).astimezone(timezone.utc).isoformat()
 
+    item["action_links"] = get_task_action_links(item)
     reschedule_note = None
 
     # Check for collisions or insufficient recovery gaps with existing scheduled items or items in this batch
     if item.get("start_time") and item.get("end_time"):
         combined = list(combined_existing)
+        existing_personal_displaced = False
 
         for other in combined:
             if pre_match and pre_match.get("id") and other.get("id") and str(other.get("id")) == str(pre_match.get("id")):
@@ -1626,6 +1783,10 @@ def resolve_and_save_schedule_item(user_id: str, task_data: dict, in_flight_item
                 loser_prop = infer_task_properties(loser, existing_items=combined)
                 # Immovable external commitments (exams, classes, appointments) must NEVER be auto-rescheduled!
                 if loser_prop.get("controllability") == "external" or not loser_prop.get("flexibility", True):
+                    continue
+
+                if loser != item and item.get("controllability") == "external" and gap_deficit == 0:
+                    existing_personal_displaced = True
                     continue
 
                 orig_s_fmt = _parse_dt(loser.get("start_time"), user_tz).astimezone(tz).strftime("%I:%M %p")
@@ -1692,6 +1853,23 @@ def resolve_and_save_schedule_item(user_id: str, task_data: dict, in_flight_item
                         sb_patch("schedule_items", patch_data, params={"id": f"eq.{other['id']}", "user_id": f"eq.{user_id}"})
                     other.update(patch_data)
                     reschedule_note = note_msg
+
+        if existing_personal_displaced:
+            def _patch_item(tid, pdata):
+                sb_patch("schedule_items", pdata, params={"id": f"eq.{tid}", "user_id": f"eq.{user_id}"})
+
+            repair_res = run_cronos_day_repair(
+                user_id=user_id,
+                all_items=combined,
+                disruption_item=item,
+                user_tz=tz,
+                patch_fn=_patch_item,
+                notify_fn=send_user_notification,
+                auto_apply=True,
+            )
+            if repair_res.get("repaired"):
+                reschedule_note = repair_res.get("explanation")
+                item["_cronos_repair"] = repair_res
 
     if item.get("strict_time") and not reschedule_note:
         s_dt = _parse_dt(item.get("start_time"))
@@ -2092,6 +2270,10 @@ CRITICAL CONVERSATIONAL & EXTRACTION PRINCIPLES:
      * Differentiate between an ACTUAL EXAM (task_type: "exam", priority: 1, controllability: "external") and STUDYING FOR AN EXAM (task_type: "study", controllability: "personal").
      * If the user has an upcoming exam in their schedule or mentions an upcoming exam, study sessions for that exam have elevated priority (Priority 2, High/Important), but remain personal/controllability="personal" (yielding to immovable external events, but prioritized over low-priority personal tasks like gaming/workouts).
      * If there is no upcoming exam, self-study is standard priority (Priority 3, Normal).
+8. MULTI-TASK EXTRACTION FROM ONE COMMAND (CRITICAL):
+   - When the user mentions MULTIPLE tasks, errands, assignments, or commitments in one sentence (e.g. "Tomorrow I have an assignment, need to buy groceries, prepare for my lab exam and go to the gym"), you MUST extract EVERY SINGLE ONE as a SEPARATE object inside the "tasks" array!
+   - NEVER merge multiple items into a single task. Each task gets its own title, task_type, duration_minutes, priority, and deadline/start_time.
+   - If a task has NO specific clock time mentioned, set fixed_start: null and fixed_end: null (and set deadline to the end of the mentioned day like YYYY-MM-DDT22:00:00) so Chrona's intelligent scheduler places each task into a separate conflict-free slot based on priority and deadline!
 
 When extracting tasks/events, return valid JSON in this exact structure:
 {
@@ -2425,34 +2607,62 @@ Extract any tasks/commitments (including updates/reschedules to existing items u
     effective_day = current_hints.get("day_str") or draft_dict.get("day_str") or "Today"
 
     if not extracted_tasks and effective_title and (effective_time or current_hints.get("day_str")):
-        t_clean = effective_title.strip()
-        if t_clean.lower() not in ["pending task", "untitled", "task", "something", "somting", "anything"]:
-            existing_match = _find_existing_schedule_item(all_user_items, new_title=t_clean)
-            if not existing_match:
-                t_time = effective_time or "6:00 PM"
-                dt_start = compute_datetime_from_day_and_time(effective_day, t_time, user_tz)
-                dur = int(current_hints.get("duration_minutes") or draft_dict.get("duration_minutes") or 60)
-                t_prop = infer_task_properties({"title": t_clean})
-                is_meeting = bool(re.search(r'\b(meeting|function|wedding|doctor|dentist|appointment|interview|lecture|class|exam|dinner)\b', t_clean.lower()))
+        # Check for multi-task comma / 'and' list fallback before falling back to single-task synthesis
+        multi_parts = [
+            re.sub(r'^(?:today|tomorrow|day after tomorrow|also|then|i have|i need to|need to|have to|gotta|must|an?|the)\s+', '', p.strip(), flags=re.IGNORECASE).strip()
+            for p in re.split(r',|\band\b|\bthen\b|;', message, flags=re.IGNORECASE)
+        ]
+        multi_parts = [p for p in multi_parts if len(p) >= 3 and p.lower() not in ("today", "tomorrow", "day after tomorrow")]
+        if len(multi_parts) >= 2 and not effective_time:
+            synth_multi = []
+            for p_title in multi_parts:
+                t_prop = infer_task_properties({"title": p_title}, user_text=message, existing_items=all_user_items)
+                synth_multi.append({
+                    "title": p_title[:1].upper() + p_title[1:],
+                    "duration_minutes": 90 if t_prop.get("task_type") in ("assignment", "study") else 60,
+                    "task_type": t_prop.get("task_type", "task"),
+                    "priority": t_prop.get("priority", 3),
+                    "flexibility": t_prop.get("flexibility", True),
+                    "controllability": t_prop.get("controllability", "personal"),
+                    "movability": t_prop.get("movability", "fluid"),
+                    "effort_level": t_prop.get("effort_level", "medium"),
+                    "fixed_start": None,
+                    "fixed_end": None,
+                })
+            extracted_tasks = synth_multi
+            result["tasks"] = extracted_tasks
+            result["action"] = "add_tasks"
+            result["clarification_needed"] = None
+            result["message"] = f"Extracted and scheduled {len(synth_multi)} separate tasks for {effective_day}."
+        else:
+            t_clean = effective_title.strip()
+            if t_clean.lower() not in ["pending task", "untitled", "task", "something", "somting", "anything"]:
+                existing_match = _find_existing_schedule_item(all_user_items, new_title=t_clean)
+                if not existing_match:
+                    t_time = effective_time or "6:00 PM"
+                    dt_start = compute_datetime_from_day_and_time(effective_day, t_time, user_tz)
+                    dur = int(current_hints.get("duration_minutes") or draft_dict.get("duration_minutes") or 60)
+                    t_prop = infer_task_properties({"title": t_clean})
+                    is_meeting = bool(re.search(r'\b(meeting|function|wedding|doctor|dentist|appointment|interview|lecture|class|exam|dinner)\b', t_clean.lower()))
 
-                synth_task = {
-                    "title": t_clean.title(),
-                    "duration_minutes": dur,
-                    "task_type": t_prop.get("task_type", "meeting" if is_meeting else "task"),
-                    "priority": 1 if is_meeting else t_prop.get("priority", 2),
-                    "flexibility": False if is_meeting else t_prop.get("flexibility", True),
-                    "controllability": "external" if is_meeting else t_prop.get("controllability", "personal"),
-                    "movability": "immovable" if is_meeting else t_prop.get("movability", "fluid"),
-                    "effort_level": t_prop.get("effort_level", "low" if is_meeting else "medium"),
-                    "fixed_start": dt_start.isoformat(),
-                    "fixed_end": (dt_start + timedelta(minutes=dur)).isoformat(),
-                }
-                extracted_tasks = [synth_task]
-                result["tasks"] = extracted_tasks
-                result["action"] = "add_tasks"
-                result["clarification_needed"] = None
-                time_disp = dt_start.astimezone(tz).strftime('%A, %b %d at %I:%M %p')
-                result["message"] = f"Locked in! I've scheduled '{t_clean.title()}' for {time_disp} ({dur}m) with full VIP priority."
+                    synth_task = {
+                        "title": t_clean.title(),
+                        "duration_minutes": dur,
+                        "task_type": t_prop.get("task_type", "meeting" if is_meeting else "task"),
+                        "priority": 1 if is_meeting else t_prop.get("priority", 2),
+                        "flexibility": False if is_meeting else t_prop.get("flexibility", True),
+                        "controllability": "external" if is_meeting else t_prop.get("controllability", "personal"),
+                        "movability": "immovable" if is_meeting else t_prop.get("movability", "fluid"),
+                        "effort_level": t_prop.get("effort_level", "low" if is_meeting else "medium"),
+                        "fixed_start": dt_start.isoformat(),
+                        "fixed_end": (dt_start + timedelta(minutes=dur)).isoformat(),
+                    }
+                    extracted_tasks = [synth_task]
+                    result["tasks"] = extracted_tasks
+                    result["action"] = "add_tasks"
+                    result["clarification_needed"] = None
+                    time_disp = dt_start.astimezone(tz).strftime('%A, %b %d at %I:%M %p')
+                    result["message"] = f"Locked in! I've scheduled '{t_clean.title()}' for {time_disp} ({dur}m) with full VIP priority."
 
     # Check strict time override in user message
     strict_keywords = [
@@ -2577,13 +2787,59 @@ async def health_check():
         "timestamp": _now_utc().isoformat(),
     }
 
+def _check_user_match(req_uid: Optional[str], auth_uid: str):
+    if req_uid and req_uid != auth_uid:
+        raise HTTPException(403, "User mismatch")
+
+@app.post("/api/auth/signup")
+async def auth_signup(body: AuthSignupRequest):
+    return signup_user(
+        email=body.email,
+        password=body.password,
+        full_name=body.full_name or "",
+        timezone_name=body.timezone or "Asia/Kolkata",
+    )
+
+@app.post("/api/auth/login")
+async def auth_login(body: AuthLoginRequest):
+    return login_user(email=body.email, password=body.password)
+
+@app.post("/api/auth/refresh")
+async def auth_refresh(body: AuthRefreshRequest):
+    return refresh_user_token(body.refresh_token)
+
+@app.post("/api/auth/logout")
+async def auth_logout():
+    return {"success": True}
+
+@app.get("/api/auth/me")
+async def auth_me(user_id: str = Depends(require_auth_user)):
+    meta = get_or_create_user_meta(user_id)
+    profile = await get_behavior_profile(user_id)
+    return {"user": {"id": user_id, **meta}, "behavior_profile": profile}
+
+@app.patch("/api/auth/me")
+async def auth_me_update(body: UserProfileUpdateRequest, user_id: str = Depends(require_auth_user)):
+    meta = update_user_meta(user_id, body.model_dump(exclude_none=True))
+    # Also sync wake_time / sleep_time / timezone into behavior_profiles
+    prof_updates = {}
+    if body.wake_time:
+        prof_updates["wake_time"] = body.wake_time
+    if body.sleep_time:
+        prof_updates["sleep_time"] = body.sleep_time
+    if body.timezone:
+        prof_updates["timezone"] = body.timezone
+    if prof_updates:
+        sb_patch("behavior_profiles", prof_updates, params={"user_id": f"eq.{user_id}"})
+        await cache_del(f"chrona:profile:{user_id}")
+    return {"success": True, "user": {"id": user_id, **meta}}
+
 # ---- ONBOARDING ----
 
 @app.post("/api/onboarding")
 async def onboarding(request: OnboardingRequest, user_id: str = Depends(get_user_id)):
     """Complete onboarding and initialize the user's behavior profile."""
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     archetype_map = {
         "morning": "early_bird",
@@ -2673,8 +2929,7 @@ async def chat(request: ChatRequest, req: Request, user_id: str = Depends(get_us
     Main Chrona conversational endpoint.
     Processes natural language and returns structured response + extracted tasks.
     """
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     user_tz = get_user_timezone(req=req, context=request.context or {"timezone": request.timezone, "timezone_offset": request.timezone_offset})
 
@@ -2685,10 +2940,21 @@ async def chat(request: ChatRequest, req: Request, user_id: str = Depends(get_us
     # Auto-process extracted tasks if present (skip re-saving if fast-path already patched DB)
     inserted_tasks = []
     reschedule_notes = []
+    cronos_repairs = []
     if result.get("already_saved"):
         inserted_tasks = list(result.get("tasks") or [])
     elif result.get("tasks"):
-        for task_data in result["tasks"]:
+        # Sort tasks so fixed/external anchors & higher-priority tasks claim optimal slots first
+        ordered_tasks = sorted(
+            result["tasks"],
+            key=lambda td: (
+                0 if (td.get("fixed_start") or td.get("start_time")) else 1,
+                0 if td.get("controllability") == "external" or td.get("flexibility") is False else 1,
+                int(td.get("priority") or 3),
+                str(td.get("deadline") or "9999"),
+            ),
+        )
+        for task_data in ordered_tasks:
             if task_data.get("is_project"):
                 # Decompose project
                 try:
@@ -2718,6 +2984,8 @@ async def chat(request: ChatRequest, req: Request, user_id: str = Depends(get_us
             else:
                 saved_item, conflict_note = resolve_and_save_schedule_item(user_id, task_data, inserted_tasks, user_text=request.message, user_tz=user_tz)
                 if saved_item:
+                    if isinstance(saved_item, dict) and "_cronos_repair" in saved_item:
+                        cronos_repairs.append(saved_item.pop("_cronos_repair"))
                     inserted_tasks.append(saved_item)
                 if conflict_note:
                     reschedule_notes.append(conflict_note)
@@ -2773,6 +3041,7 @@ async def chat(request: ChatRequest, req: Request, user_id: str = Depends(get_us
         "schedule_trigger": result.get("schedule_trigger", False),
         "decomposition": result.get("decomposition"),
         "quick_actions": quick_actions,
+        "cronos_repair": cronos_repairs[0] if cronos_repairs else None,
     }
 
 @app.post("/api/chat/upload")
@@ -2797,8 +3066,10 @@ async def chat_upload(
     file_name = ""
 
     if file:
+        import inspect
         file_name = file.filename or "uploaded_file"
-        content = await file.read()
+        raw_read = file.read()
+        content = await raw_read if inspect.isawaitable(raw_read) else raw_read
         mime_type = file.content_type or ("application/pdf" if file_name.lower().endswith(".pdf") else "image/jpeg")
         prompt_text = f"{MULTIMODAL_EXTRACTION_PROMPT}\n\nToday's date and time: {datetime.now(user_tz).strftime('%Y-%m-%d %A %H:%M')}"
         if message and message.strip():
@@ -2855,7 +3126,7 @@ async def chat_upload(
 
         if not inserted_tasks and not extracted_tasks:
             final_msg = (
-                f"I received your uploaded file '{file_name}', but wasn't able to automatically detect scheduled events. "
+                f"I received your uploaded file '{file_name}', but wasn't able to automatically detect legible text or scheduled events. "
                 "Could you please type or paste your key schedule commitments? "
                 "I'll immediately organize your schedule with dynamic transition buffers."
             )
@@ -3081,8 +3352,7 @@ async def decompose(
     user_id: str = Depends(get_user_id)
 ):
     """Decompose a project/goal into subtasks using AI."""
-    if project.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(project.user_id, user_id)
 
     deadline_str = project.deadline.isoformat() if project.deadline else None
     result = decompose_goal(project.title, project.description or "", deadline_str)
@@ -3141,8 +3411,7 @@ async def schedule_generate(request: ScheduleGenerateRequest, user_id: str = Dep
     Generate an intelligent schedule for the user.
     Uses EDF scheduler + AI optimization for realistic placement.
     """
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     # Date range
     now = _now_utc()
@@ -3287,8 +3556,7 @@ async def schedule_generate(request: ScheduleGenerateRequest, user_id: str = Dep
 @app.post("/api/schedule/auto-reschedule")
 async def schedule_auto_reschedule(request: AutoRescheduleRequest, req: Request, user_id: str = Depends(get_user_id)):
     """Automatically find and apply the next best free slot for impossible/missed/overdue tasks and resolve conflicts."""
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     user_tz = get_user_timezone(req)
     tz = user_tz or _get_default_tz()
@@ -3428,8 +3696,7 @@ async def schedule_auto_reschedule(request: AutoRescheduleRequest, req: Request,
 @app.post("/api/schedule/accept")
 async def schedule_accept(request: ScheduleAcceptRequest, user_id: str = Depends(get_user_id)):
     """Accept and persist a proposed schedule."""
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     # Validate before committing
     plan = []
@@ -3625,8 +3892,7 @@ async def schedule_override_break(req: OverrideBreakRequest, request: Request, u
 @app.post("/api/schedule/fixed")
 async def schedule_fixed_create(item: FixedCommitmentCreate, req: Request, user_id: str = Depends(get_user_id)):
     """Create a commitment with intelligent inference and conflict resolution."""
-    if item.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(item.user_id, user_id)
 
     user_tz = get_user_timezone(req)
     dur = int((item.end_time - item.start_time).total_seconds() / 60)
@@ -3680,8 +3946,7 @@ async def update_schedule_item(item_id: str, body: dict, user_id: str = Depends(
 @app.post("/api/tasks/complete")
 async def complete_task(request: TaskCompleteRequest, user_id: str = Depends(get_user_id)):
     """Mark a task as complete and update behavior profile."""
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     now = _now_utc()
 
@@ -3724,8 +3989,7 @@ async def complete_task(request: TaskCompleteRequest, user_id: str = Depends(get
 @app.post("/api/tasks/skip")
 async def skip_task(request: TaskCompleteRequest, user_id: str = Depends(get_user_id)):
     """Mark a task as skipped and automatically reschedule it to the next viable slot."""
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     # Get the task
     resp = sb_get("schedule_items", {"id": f"eq.{request.task_id}", "user_id": f"eq.{user_id}"})
@@ -3793,8 +4057,7 @@ async def skip_task(request: TaskCompleteRequest, user_id: str = Depends(get_use
 @app.post("/api/repair/propose")
 async def repair_propose(request: RepairProposeRequest, user_id: str = Depends(get_user_id)):
     """Generate repair proposals for a disrupted task."""
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     # Get the disrupted task
     resp = sb_get("schedule_items", {"id": f"eq.{request.disrupted_task_id}", "user_id": f"eq.{user_id}"})
@@ -3851,8 +4114,7 @@ Propose 3 repair strategies. Return JSON:
 @app.post("/api/repair/apply")
 async def repair_apply(request: RepairApplyRequest, user_id: str = Depends(get_user_id)):
     """Apply a selected repair proposal."""
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     proposal = request.proposal
     task_id = proposal.get("task_id") or proposal.get("id")
@@ -3907,8 +4169,7 @@ async def behavior_profile_get(user_id: str = Depends(get_user_id)):
 
 @app.post("/api/behavior/update")
 async def behavior_update(request: BehaviorUpdateRequest, user_id: str = Depends(get_user_id)):
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     slot = None
     if request.actual_start:
@@ -4074,8 +4335,7 @@ async def execute_agent(request: AgentExecuteRequest, user_id: str = Depends(get
     Delegate a task to a specialized AI Execution Agent (Section 4H).
     Generates study guides, research briefings, executive summaries, or checklists.
     """
-    if request.user_id != user_id:
-        raise HTTPException(403, "User mismatch")
+    _check_user_match(request.user_id, user_id)
 
     # Fetch task
     resp = sb_get("schedule_items", {"id": f"eq.{request.task_id}", "user_id": f"eq.{user_id}"})
@@ -4181,6 +4441,457 @@ async def explain_schedule_decision(task_id: str, user_id: str = Depends(get_use
         "archetype": archetype,
         "explanation": explanation,
     }
+
+# ==============================
+# VOICE-FIRST COMMANDS
+# ==============================
+
+@app.post("/api/voice/transcribe")
+async def voice_transcribe(
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_user_id),
+):
+    """Transcribe spoken audio using Groq Whisper with Gemini multimodal fallback."""
+    import inspect
+    raw_read = file.read()
+    audio_bytes = await raw_read if inspect.isawaitable(raw_read) else raw_read
+    res = await asyncio.to_thread(
+        transcribe_audio_bytes,
+        audio_bytes,
+        file.filename or "voice.webm",
+        file.content_type or "audio/webm",
+        router,
+    )
+    return {"success": True, **res}
+
+@app.post("/api/voice/command")
+async def voice_command(
+    req: Request,
+    file: UploadFile = File(...),
+    session_id: Optional[str] = Form(None),
+    user_id: str = Depends(get_user_id),
+):
+    """Transcribe audio and immediately run it through Chrona's chat scheduling engine."""
+    import inspect
+    raw_read = file.read()
+    audio_bytes = await raw_read if inspect.isawaitable(raw_read) else raw_read
+    tr = await asyncio.to_thread(
+        transcribe_audio_bytes,
+        audio_bytes,
+        file.filename or "voice.webm",
+        file.content_type or "audio/webm",
+        router,
+    )
+    transcript = tr["transcript"]
+    chat_req = ChatRequest(user_id=user_id, message=transcript, session_id=session_id)
+    chat_res = await chat(chat_req, req, user_id=user_id)
+    return {"transcript": transcript, "transcription_provider": tr["provider"], **chat_res}
+
+# ==============================
+# CRONOS ADAPTIVE DAY REPAIR
+# ==============================
+
+class CronosRepairRequest(BaseModel):
+    disruption_title: Optional[str] = None
+    disruption_start: Optional[str] = None
+    disruption_end: Optional[str] = None
+    task_type: Optional[str] = "meeting"
+    auto_apply: bool = True
+    notify: bool = True
+
+@app.post("/api/repair/cronos")
+async def cronos_adaptive_repair(
+    body: CronosRepairRequest,
+    req: Request,
+    user_id: str = Depends(get_user_id),
+):
+    """
+    Cronos Adaptive Day Repair:
+    - Optionally inserts a newly added unexpected commitment (e.g. unexpected meeting 5-6 PM)
+    - Detects conflicts, preserves fixed commitments, checks remaining free slots,
+      recalculates task priorities/urgencies/deadlines, moves affected tasks cleanly,
+      explains what changed and why, and notifies the user.
+    """
+    user_tz = get_user_timezone(req) or _get_default_tz()
+    profile = await get_behavior_profile(user_id)
+    wake = profile.get("wake_time", "07:30")
+    sleep = profile.get("sleep_time", "23:00")
+
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+    all_items = resp.json() if resp.status_code == 200 else []
+
+    disruption_item = None
+    if body.disruption_title and body.disruption_start:
+        s_dt = _parse_dt(body.disruption_start, user_tz)
+        e_dt = _parse_dt(body.disruption_end, user_tz) if body.disruption_end else (s_dt + timedelta(minutes=60) if s_dt else None)
+        if not s_dt or not e_dt or e_dt <= s_dt:
+            raise HTTPException(400, "Valid disruption_start and disruption_end are required")
+        dur = max(15, int((e_dt - s_dt).total_seconds() / 60))
+        d_payload = {
+            "user_id": user_id,
+            "title": body.disruption_title.strip(),
+            "task_type": body.task_type or "meeting",
+            "start_time": s_dt.isoformat(),
+            "end_time": e_dt.isoformat(),
+            "duration_minutes": dur,
+            "priority": 1,
+            "flexibility": False,
+            "controllability": "external",
+            "movability": "immovable",
+            "status": "scheduled",
+            "completion_note": "Unexpected commitment preserved by Cronos",
+        }
+        if body.auto_apply:
+            p_resp = sb_post("schedule_items", d_payload)
+            if p_resp.status_code in (200, 201) and p_resp.json():
+                disruption_item = p_resp.json()[0] if isinstance(p_resp.json(), list) else p_resp.json()
+            else:
+                disruption_item = d_payload
+        else:
+            disruption_item = d_payload
+
+    def _patch_fn(tid: str, pdata: dict):
+        sb_patch("schedule_items", pdata, params={"id": f"eq.{tid}", "user_id": f"eq.{user_id}"})
+
+    result = run_cronos_day_repair(
+        user_id=user_id,
+        all_items=all_items,
+        disruption_item=disruption_item,
+        wake_time=wake,
+        sleep_time=sleep,
+        user_tz=user_tz,
+        patch_fn=_patch_fn,
+        notify_fn=send_user_notification if body.notify else None,
+        auto_apply=body.auto_apply,
+    )
+    return {"success": True, **result}
+
+@app.get("/api/repair/logs")
+async def get_cronos_repair_logs(user_id: str = Depends(get_user_id)):
+    return {"logs": list_repair_logs(user_id)}
+
+# ==============================
+# CALENDAR & FREE APP INTEGRATIONS
+# ==============================
+
+class IcsConnectRequest(BaseModel):
+    feed_url: str
+    display_name: Optional[str] = "External Calendar (ICS)"
+
+class TodoistConnectRequest(BaseModel):
+    api_token: str
+
+class WebhookConnectRequest(BaseModel):
+    webhook_url: str
+    display_name: Optional[str] = "Webhook / ntfy.sh"
+
+class DeliveryParseRequest(BaseModel):
+    text: str
+    auto_save: bool = True
+
+def _make_sync_callbacks(user_id: str, user_tz: timezone):
+    def _save_fn(item_data: dict):
+        r = sb_post("schedule_items", item_data)
+        if r.status_code in (200, 201) and r.json():
+            return r.json()[0] if isinstance(r.json(), list) else r.json()
+        return None
+
+    def _patch_fn(tid: str, pdata: dict):
+        sb_patch("schedule_items", pdata, params={"id": f"eq.{tid}", "user_id": f"eq.{user_id}"})
+
+    def _repair_fn(disruption_item: dict):
+        resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+        items = resp.json() if resp.status_code == 200 else []
+        return run_cronos_day_repair(
+            user_id=user_id,
+            all_items=items,
+            disruption_item=disruption_item,
+            user_tz=user_tz,
+            patch_fn=_patch_fn,
+            notify_fn=send_user_notification,
+            auto_apply=True,
+        )
+    return _save_fn, _patch_fn, _repair_fn
+
+@app.get("/api/integrations")
+async def integrations_list(user_id: str = Depends(get_user_id)):
+    meta = get_or_create_user_meta(user_id)
+    return {
+        "integrations": list_integrations(user_id),
+        "google_oauth": get_google_oauth_status(),
+        "ics_export_token": meta.get("ics_feed_token"),
+        "available_free_apps": [
+            {"id": "google_calendar", "name": "Google Calendar", "kind": "calendar", "free": True},
+            {"id": "ics_feed", "name": "Universal iCal / ICS Feed (Google/Apple/Outlook)", "kind": "calendar", "free": True},
+            {"id": "chrona_timer", "name": "Focus & Pomodoro Timer", "kind": "productivity", "free": True},
+            {"id": "todoist", "name": "Todoist Personal Sync", "kind": "tasks", "free": True},
+            {"id": "food_delivery", "name": "Swiggy / Zomato / Blinkit Action Launcher", "kind": "delivery", "free": True},
+            {"id": "amazon_tracking", "name": "Amazon & Package Delivery Parser", "kind": "delivery", "free": True},
+            {"id": "webhook", "name": "ntfy.sh / n8n / IFTTT Webhook Bridge", "kind": "automation", "free": True},
+        ],
+    }
+
+@app.get("/api/integrations/google/auth-url")
+async def google_auth_url(user_id: str = Depends(get_user_id)):
+    try:
+        url = build_google_auth_url(user_id)
+        return {"auth_url": url}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+@app.get("/api/integrations/google/callback")
+async def google_oauth_callback(code: str, state: str):
+    integ = exchange_google_code(user_id=state, code=code)
+    return {"success": True, "integration": integ, "message": "Google Calendar connected! Return to Chrona and click Sync."}
+
+@app.post("/api/integrations/google/sync")
+async def google_calendar_sync(req: Request, user_id: str = Depends(get_user_id)):
+    user_tz = get_user_timezone(req) or _get_default_tz()
+    try:
+        events = fetch_google_calendar_events(user_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+    existing = resp.json() if resp.status_code == 200 else []
+    save_fn, patch_fn, repair_fn = _make_sync_callbacks(user_id, user_tz)
+
+    pull_res = sync_external_events_to_chrona(
+        user_id=user_id,
+        provider="google_calendar",
+        raw_events=events,
+        existing_schedule=existing,
+        save_fn=save_fn,
+        patch_fn=patch_fn,
+        repair_fn=repair_fn,
+        user_tz=user_tz,
+    )
+
+    # Push Chrona-originated future scheduled items back to Google Calendar idempotently
+    pushed = 0
+    for it in existing:
+        if it.get("status") in ("scheduled", "rescheduled") and it.get("start_time") and it.get("end_time"):
+            if it.get("external_source") != "google_calendar":
+                try:
+                    res = push_item_to_google_calendar(user_id, it)
+                    if res:
+                        pushed += 1
+                except Exception:
+                    pass
+    return {"success": True, "pushed_to_google": pushed, **pull_res}
+
+@app.post("/api/integrations/ics/connect")
+async def ics_connect(body: IcsConnectRequest, req: Request, user_id: str = Depends(get_user_id)):
+    url = (body.feed_url or "").strip()
+    if not url.startswith(("http://", "https://", "webcal://")):
+        raise HTTPException(400, "Please provide a valid http(s):// or webcal:// ICS feed URL")
+    fetch_url = url.replace("webcal://", "https://", 1)
+    try:
+        r = requests.get(fetch_url, timeout=10)
+        if not r.ok:
+            raise HTTPException(400, f"Could not fetch ICS feed (HTTP {r.status_code})")
+        raw_events = parse_ics_content(r.text, default_tz=get_user_timezone(req) or _get_default_tz())
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, f"Failed to fetch/parse ICS feed: {e}")
+
+    upsert_integration(
+        user_id=user_id,
+        provider="ics_feed",
+        display_name=body.display_name or "Calendar ICS Feed",
+        status="connected",
+        config={"feed_url": fetch_url},
+    )
+    user_tz = get_user_timezone(req) or _get_default_tz()
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+    existing = resp.json() if resp.status_code == 200 else []
+    save_fn, patch_fn, repair_fn = _make_sync_callbacks(user_id, user_tz)
+    res = sync_external_events_to_chrona(user_id, "ics_feed", raw_events, existing, save_fn, patch_fn, repair_fn, user_tz=user_tz)
+    return {"success": True, "events_parsed": len(raw_events), **res}
+
+@app.post("/api/integrations/ics/sync")
+async def ics_sync(req: Request, user_id: str = Depends(get_user_id)):
+    integ = get_integration(user_id, "ics_feed")
+    if not integ:
+        raise HTTPException(404, "No ICS calendar feed connected")
+    url = (integ.get("config") or {}).get("feed_url")
+    if not url:
+        raise HTTPException(400, "ICS feed URL missing")
+    return await ics_connect(IcsConnectRequest(feed_url=url, display_name=integ.get("display_name")), req, user_id=user_id)
+
+@app.post("/api/integrations/ics/upload")
+async def ics_upload(
+    req: Request,
+    file: Optional[UploadFile] = File(None),
+    ics_text: Optional[str] = Form(None),
+    user_id: str = Depends(get_user_id),
+):
+    content = (ics_text or "").strip()
+    if file:
+        import inspect
+        raw_read = file.read()
+        raw_bytes = await raw_read if inspect.isawaitable(raw_read) else raw_read
+        content = raw_bytes.decode("utf-8", errors="ignore")
+    if not content:
+        raise HTTPException(400, "ICS file or text is required")
+
+    user_tz = get_user_timezone(req) or _get_default_tz()
+    raw_events = parse_ics_content(content, default_tz=user_tz)
+    if not raw_events:
+        raise HTTPException(400, "No valid VEVENT calendar entries found in ICS data")
+
+    upsert_integration(user_id, "ics_feed", display_name="Imported ICS Calendar", status="connected", config={"source": "upload"})
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+    existing = resp.json() if resp.status_code == 200 else []
+    save_fn, patch_fn, repair_fn = _make_sync_callbacks(user_id, user_tz)
+    res = sync_external_events_to_chrona(user_id, "ics_feed", raw_events, existing, save_fn, patch_fn, repair_fn, user_tz=user_tz)
+    return {"success": True, "events_parsed": len(raw_events), **res}
+
+@app.get("/api/integrations/ics/export")
+async def ics_export(user_id: str = Depends(get_user_id)):
+    from fastapi.responses import Response
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+    items = resp.json() if resp.status_code == 200 else []
+    ics_body = generate_user_ics_feed(user_id, items)
+    return Response(
+        content=ics_body,
+        media_type="text/calendar",
+        headers={"Content-Disposition": 'attachment; filename="chrona-schedule.ics"'},
+    )
+
+@app.get("/api/calendar/feed.ics")
+async def public_ics_feed(token: str):
+    from fastapi.responses import Response
+    meta = get_user_by_ics_token(token)
+    if not meta:
+        raise HTTPException(404, "Invalid calendar feed token")
+    uid = meta["user_id"]
+    resp = sb_get("schedule_items", {"user_id": f"eq.{uid}", "status": "neq.cancelled"})
+    items = resp.json() if resp.status_code == 200 else []
+    return Response(content=generate_user_ics_feed(uid, items), media_type="text/calendar")
+
+@app.post("/api/integrations/todoist/connect")
+async def todoist_connect(body: TodoistConnectRequest, user_id: str = Depends(get_user_id)):
+    tok = (body.api_token or "").strip()
+    if not tok:
+        raise HTTPException(400, "Todoist API token required")
+    upsert_integration(user_id, "todoist", display_name="Todoist", status="connected", credentials={"api_token": tok})
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+    existing = resp.json() if resp.status_code == 200 else []
+    save_fn, _, _ = _make_sync_callbacks(user_id, timezone.utc)
+    try:
+        res = sync_todoist_tasks(user_id, existing, save_fn)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    return {"success": True, **res}
+
+@app.post("/api/integrations/todoist/sync")
+async def todoist_sync(user_id: str = Depends(get_user_id)):
+    resp = sb_get("schedule_items", {"user_id": f"eq.{user_id}", "status": "neq.cancelled"})
+    existing = resp.json() if resp.status_code == 200 else []
+    save_fn, _, _ = _make_sync_callbacks(user_id, timezone.utc)
+    try:
+        res = sync_todoist_tasks(user_id, existing, save_fn)
+        return {"success": True, **res}
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+@app.post("/api/integrations/webhook/connect")
+async def webhook_connect(body: WebhookConnectRequest, user_id: str = Depends(get_user_id)):
+    url = (body.webhook_url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "Webhook URL must start with http:// or https://")
+    integ = upsert_integration(
+        user_id=user_id,
+        provider="webhook",
+        display_name=body.display_name or "Webhook / ntfy.sh",
+        status="connected",
+        config={"webhook_url": url},
+    )
+    return {"success": True, "integration": integ}
+
+@app.post("/api/integrations/delivery/parse")
+async def delivery_parse(body: DeliveryParseRequest, req: Request, user_id: str = Depends(get_user_id)):
+    user_tz = get_user_timezone(req) or _get_default_tz()
+    task_data = parse_delivery_or_order_text(body.text, user_tz=user_tz)
+    saved_item = None
+    conflict_note = None
+    if body.auto_save:
+        saved_item, conflict_note = resolve_and_save_schedule_item(user_id, task_data, [], user_text=body.text, user_tz=user_tz)
+    return {"success": True, "parsed_task": task_data, "saved_item": saved_item, "conflict_note": conflict_note}
+
+@app.delete("/api/integrations/{provider}")
+async def integration_disconnect(provider: str, user_id: str = Depends(get_user_id)):
+    deleted = delete_integration(user_id, provider)
+    return {"success": True, "disconnected": deleted, "provider": provider}
+
+# ==============================
+# PHONE VERIFICATION & NOTIFICATIONS
+# ==============================
+
+class PhoneStartRequest(BaseModel):
+    phone_number: str
+    channel: Optional[str] = "whatsapp"  # whatsapp | sms
+
+class PhoneConfirmRequest(BaseModel):
+    code: str
+    phone_number: Optional[str] = None
+
+class NotificationTestRequest(BaseModel):
+    channel: Optional[str] = None
+    title: Optional[str] = "Chrona Test Alert"
+    body: Optional[str] = "Your Chrona notifications are connected and active."
+
+@app.get("/api/notifications/capabilities")
+async def notification_capabilities(user_id: str = Depends(get_user_id)):
+    meta = get_or_create_user_meta(user_id)
+    return {
+        "capabilities": get_provider_capabilities(),
+        "phone_number": meta.get("phone_number"),
+        "phone_verified": bool(meta.get("phone_verified")),
+        "notification_channel": meta.get("notification_channel", "whatsapp"),
+        "whatsapp_opt_in": bool(meta.get("whatsapp_opt_in", True)),
+        "sms_opt_in": bool(meta.get("sms_opt_in", True)),
+    }
+
+@app.post("/api/notifications/phone/start")
+async def phone_verification_start(body: PhoneStartRequest, user_id: str = Depends(get_user_id)):
+    try:
+        return start_phone_verification(user_id, body.phone_number, channel=body.channel or "sms")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+@app.post("/api/notifications/phone/verify")
+async def phone_verification_confirm(body: PhoneConfirmRequest, user_id: str = Depends(get_user_id)):
+    try:
+        res = confirm_phone_verification(user_id, body.code, phone=body.phone_number)
+        return {"success": True, **res}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+@app.get("/api/notifications")
+async def notifications_list(limit: int = 30, user_id: str = Depends(get_user_id)):
+    items = list_notifications(user_id, limit=limit)
+    unread = sum(1 for it in items if not it.get("read_at") and it.get("channel") == "in_app")
+    return {"notifications": items, "unread_count": unread}
+
+@app.post("/api/notifications/read")
+async def notifications_mark_read(notification_id: Optional[str] = None, user_id: str = Depends(get_user_id)):
+    updated = mark_notification_read(user_id, notification_id=notification_id)
+    return {"success": True, "marked_read": updated}
+
+@app.post("/api/notifications/test")
+async def notifications_test(body: NotificationTestRequest, user_id: str = Depends(get_user_id)):
+    return send_user_notification(
+        user_id=user_id,
+        title=body.title or "Chrona Test Alert",
+        body=body.body or "Your Chrona schedule alerts are active.",
+        event_type="test",
+        preferred_channel=body.channel,
+    )
 
 # ==============================
 # STARTUP

@@ -1,6 +1,6 @@
 import {
   setCors,
-  getUserId,
+  resolveUserId,
   getTimezoneContext,
   getSupabase,
   enrichScheduleItem,
@@ -14,7 +14,8 @@ export default async function handler(req, res) {
     return res.status(200).end()
   }
 
-  const userId = getUserId(req)
+  const userId = await resolveUserId(req, res)
+  if (!userId) return
   const tzCtx = getTimezoneContext(req)
   const supabase = getSupabase()
   let items = []

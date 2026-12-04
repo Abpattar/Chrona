@@ -27,12 +27,52 @@ export function setCors(res, methods = 'GET, POST, PATCH, DELETE, OPTIONS') {
   res.setHeader('Access-Control-Allow-Methods', methods)
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, X-User-ID, X-Timezone, X-Timezone-Offset'
+    'Content-Type, Authorization, X-User-ID, X-Timezone, X-Timezone-Offset'
   )
 }
 
 export function getUserId(req) {
   return req.headers['x-user-id'] || DEFAULT_USER_ID
+}
+
+export async function resolveUserId(req, res, requireAuth = false) {
+  const authHeader = String(req.headers['authorization'] || '').trim()
+  const headerUid = String(req.headers['x-user-id'] || '').trim()
+
+  if (authHeader) {
+    if (!authHeader.toLowerCase().startsWith('bearer ')) {
+      res.status(401).json({ detail: 'Invalid Authorization header format' })
+      return null
+    }
+    const token = authHeader.split(' ', 2)[1].trim()
+    const supabase = getSupabase()
+    if (!supabase) {
+      res.status(500).json({ detail: 'Supabase not configured' })
+      return null
+    }
+    try {
+      const { data, error } = await supabase.auth.getUser(token)
+      if (error || !data?.user?.id) {
+        res.status(401).json({ detail: 'Invalid or expired authentication token' })
+        return null
+      }
+      const tokenUid = data.user.id
+      if (headerUid && headerUid !== tokenUid) {
+        res.status(403).json({ detail: 'Access denied: user ID mismatch' })
+        return null
+      }
+      return tokenUid
+    } catch {
+      res.status(401).json({ detail: 'Token verification failed' })
+      return null
+    }
+  }
+
+  if (requireAuth) {
+    res.status(401).json({ detail: 'Authentication required. Please log in.' })
+    return null
+  }
+  return headerUid || DEFAULT_USER_ID
 }
 
 export function getTimezoneContext(req, body = null) {
@@ -144,7 +184,39 @@ export async function callGemini({ parts, jsonMode = false, perModelTimeoutMs = 
     }
   }
 
-  throw new Error(`Gemini request failed (${errors.slice(-2).join(' | ')})`)
+  // Groq text fallback if Gemini fails or quota exhausted
+  const groqKey = (process.env.GROQ_API_KEY || process.env.GROQ_KEY_CHAT || '').trim()
+  const textOnly = Array.isArray(parts) && parts.every((p) => typeof p?.text === 'string')
+  if (groqKey && textOnly) {
+    try {
+      const promptText = parts.map((p) => p.text).join('\n\n')
+      const gResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${groqKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+          messages: [{ role: 'user', content: promptText }],
+          temperature: 0.2,
+          max_tokens: 4096,
+          ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+        }),
+      })
+      if (gResp.ok) {
+        const gData = await gResp.json()
+        const content = gData?.choices?.[0]?.message?.content?.trim() || ''
+        if (content) {
+          return jsonMode ? JSON.parse(stripJsonFences(content)) : content
+        }
+      }
+    } catch (gErr) {
+      errors.push(`groq: ${gErr.message}`)
+    }
+  }
+
+  throw new Error(`AI request failed (${errors.slice(-2).join(' | ')})`)
 }
 
 export async function fetchRawActiveScheduleItems(supabase, userId) {
@@ -261,6 +333,7 @@ Return ONLY valid JSON with this exact structure:
 }
 
 Critical Rules:
+- MULTI-TASK EXTRACTION: If the user mentions MULTIPLE tasks, errands, assignments, or commitments in one message (e.g. "Tomorrow I have an assignment, need to buy groceries, prepare for my lab exam and go to the gym"), extract EVERY SINGLE ONE as a separate object inside "tasks"! Never merge multiple tasks into one. Set start_time to null if no exact clock time was stated so Chrona places them into separate open slots.
 - If user says "X on <old date> was cancelled/moved and is now on <new date>", ALWAYS emit ONE "reschedule" operation on X's target_id moving it to <new date> (preserving X's original title, duration, and time-of-day if user didn't specify a new time), OR if it's a different new event, emit "cancel" on the old item AND put the new item in "tasks". NEVER leave the cancelled old event behind!
 - Always use timezone offset ${tzCtx.offsetStr} on all ISO datetimes.
 - For "this month" when today is ${tzCtx.localDateStr}, range_start is "${tzCtx.localDateStr.slice(0, 7)}-01T00:00:00${tzCtx.offsetStr}" and range_end is the last day of that month at "23:59:59${tzCtx.offsetStr}".`
@@ -584,6 +657,38 @@ export function findNextOpenSlot(durationMin, existingItems, tzCtx, earliestStar
   }
 }
 
+export function getTaskActionLinks(task) {
+  const title = (task?.title || '').trim()
+  const tLow = title.toLowerCase()
+  const tType = (task?.task_type || '').toLowerCase()
+  const links = []
+
+  if (
+    ['study', 'assignment', 'work', 'project', 'research'].includes(tType) ||
+    /(study|exam|prep|assignment|code|project|homework|read)/i.test(tLow)
+  ) {
+    links.push({
+      app: 'chrona_timer',
+      label: 'Start Focus Timer',
+      kind: 'internal_timer',
+      duration_minutes: Number(task?.duration_minutes) || 60,
+    })
+  }
+  if (/(lunch|dinner|breakfast|food|order meal|swiggy|zomato|ubereats|doordash)/i.test(tLow)) {
+    const q = encodeURIComponent(title)
+    links.push({ app: 'swiggy', label: 'Order on Swiggy', url: `https://www.swiggy.com/search?query=${q}`, kind: 'external' })
+    links.push({ app: 'zomato', label: 'Order on Zomato', url: `https://www.zomato.com/search?q=${q}`, kind: 'external' })
+  }
+  if (/(grocer|milk|vegetables|blinkit|zepto|instamart|supermarket)/i.test(tLow)) {
+    const q = encodeURIComponent(title.replace(/\bbuy\b/i, '').trim() || 'groceries')
+    links.push({ app: 'blinkit', label: 'Quick Groceries (Blinkit)', url: `https://blinkit.com/s/?q=${q}`, kind: 'external' })
+  }
+  if (/(amazon|package|parcel|delivery|flipkart|courier)/i.test(tLow)) {
+    links.push({ app: 'amazon_orders', label: 'Track Amazon Orders', url: 'https://www.amazon.in/gp/css/order-history', kind: 'external' })
+  }
+  return links
+}
+
 export function enrichScheduleItem(row) {
   const startMs = row.start_time ? new Date(row.start_time).getTime() : NaN
   const endMs = row.end_time ? new Date(row.end_time).getTime() : NaN
@@ -592,11 +697,13 @@ export function enrichScheduleItem(row) {
       ? Math.round((endMs - startMs) / 60000)
       : row.duration_minutes || 60
 
-  return {
+  const enriched = {
     ...row,
     duration_minutes: durationMinutes,
     movability: row.movability || (row.flexibility === false ? 'immovable' : 'fluid'),
   }
+  enriched.action_links = row.action_links || getTaskActionLinks(enriched)
+  return enriched
 }
 
 const STOP_WORDS = new Set([
@@ -793,5 +900,484 @@ export async function saveExtractedTasks(supabase, userId, tasks, tzCtx) {
   }
 
   return { saved, repeated }
+}
+
+// ── User Metadata in Supabase Auth (Zero extra DB migrations needed) ────────
+
+export async function getUserMeta(supabase, userId) {
+  const defaults = {
+    user_id: userId,
+    full_name: '',
+    phone_number: null,
+    phone_verified: false,
+    whatsapp_opt_in: true,
+    sms_opt_in: true,
+    notification_channel: 'whatsapp',
+    timezone: 'Asia/Kolkata',
+    wake_time: '07:30',
+    sleep_time: '23:00',
+    ics_feed_token: Buffer.from(userId).toString('base64url').slice(0, 24),
+    integrations: {},
+    notification_logs: [],
+  }
+  if (!supabase || !userId) return defaults
+  try {
+    const { data, error } = await supabase.auth.admin.getUserById(userId)
+    if (error || !data?.user) return defaults
+    const u = data.user
+    const m = u.user_metadata || {}
+    return {
+      ...defaults,
+      ...m,
+      user_id: u.id,
+      email: u.email,
+      ics_feed_token: m.ics_feed_token || defaults.ics_feed_token,
+      integrations: m.integrations || {},
+      notification_logs: Array.isArray(m.notification_logs) ? m.notification_logs : [],
+    }
+  } catch {
+    return defaults
+  }
+}
+
+export async function updateUserMeta(supabase, userId, patch) {
+  const cur = await getUserMeta(supabase, userId)
+  const next = { ...cur, ...patch, updated_at: new Date().toISOString() }
+  if (supabase && userId) {
+    try {
+      await supabase.auth.admin.updateUserById(userId, {
+        user_metadata: next,
+      })
+    } catch (e) {
+      console.warn('updateUserMeta error:', e.message)
+    }
+  }
+  return next
+}
+
+// ── Phone Verification & Real Notifications ─────────────────────────────────
+
+export function normalizeE164(phone, defaultCountry = '+91') {
+  let raw = String(phone || '').trim().replace(/[^\d+]/g, '')
+  if (!raw) throw new Error('Phone number is required')
+  if (raw.startsWith('00')) raw = '+' + raw.slice(2)
+  if (!raw.startsWith('+')) {
+    const digits = raw.replace(/\D/g, '')
+    if (digits.length === 10) raw = `${defaultCountry}${digits}`
+    else if (digits.length >= 11) raw = `+${digits}`
+    else throw new Error('Enter a valid phone number with country code (e.g. +919876543210)')
+  }
+  const d = raw.replace(/\D/g, '')
+  if (d.length < 8 || d.length > 15) throw new Error('Phone number must be 8-15 digits in E.164 format')
+  return `+${d}`
+}
+
+export function getNotificationCapabilities() {
+  const twSid = (process.env.TWILIO_ACCOUNT_SID || '').trim()
+  const twTok = (process.env.TWILIO_AUTH_TOKEN || '').trim()
+  const twSms = (process.env.TWILIO_SMS_FROM || '').trim()
+  const twWa = (process.env.TWILIO_WHATSAPP_FROM || '').trim()
+  const metaTok = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim()
+  const metaId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim()
+  return {
+    sms_configured: Boolean(twSid && twTok && twSms),
+    whatsapp_configured: Boolean((twSid && twTok && twWa) || (metaTok && metaId)),
+    twilio_configured: Boolean(twSid && twTok),
+    meta_whatsapp_configured: Boolean(metaTok && metaId),
+    in_app_enabled: true,
+  }
+}
+
+export async function deliverExternalNotificationJS(toE164, body, channel = 'whatsapp') {
+  const ch = String(channel || 'whatsapp').toLowerCase()
+  const metaTok = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim()
+  const metaId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim()
+  if (ch === 'whatsapp' && metaTok && metaId) {
+    try {
+      const r = await fetch(`https://graph.facebook.com/v20.0/${metaId}/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${metaTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: toE164.replace(/\D/g, ''),
+          type: 'text',
+          text: { preview_url: false, body: body.slice(0, 4096) },
+        }),
+      })
+      if (r.ok) {
+        const d = await r.json()
+        return { delivered: true, status: 'sent', provider: 'meta_whatsapp', provider_message_id: d?.messages?.[0]?.id }
+      }
+      return { delivered: false, status: 'failed', error: `Meta WhatsApp HTTP ${r.status}` }
+    } catch (e) {
+      return { delivered: false, status: 'failed', error: e.message }
+    }
+  }
+
+  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim()
+  const tok = (process.env.TWILIO_AUTH_TOKEN || '').trim()
+  if (!sid || !tok) {
+    return { delivered: false, status: 'unconfigured', error: 'TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN not configured in environment variables.' }
+  }
+  const fromNum = ch === 'whatsapp' ? (process.env.TWILIO_WHATSAPP_FROM || '').trim() : (process.env.TWILIO_SMS_FROM || '').trim()
+  if (!fromNum) {
+    return { delivered: false, status: 'unconfigured', error: `TWILIO_${ch.toUpperCase()}_FROM not configured in environment variables.` }
+  }
+  const fromVal = ch === 'whatsapp' && !fromNum.startsWith('whatsapp:') ? `whatsapp:${fromNum}` : fromNum
+  const toVal = ch === 'whatsapp' ? `whatsapp:${toE164}` : toE164
+
+  try {
+    const auth = Buffer.from(`${sid}:${tok}`).toString('base64')
+    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
+      method: 'POST',
+      headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ From: fromVal, To: toVal, Body: body.slice(0, 1600) }).toString(),
+    })
+    if (r.ok) {
+      const d = await r.json()
+      return { delivered: true, status: 'sent', provider: `twilio_${ch}`, provider_message_id: d?.sid }
+    }
+    const errText = await r.text()
+    return { delivered: false, status: 'failed', error: `Twilio error (${r.status}): ${errText.slice(0, 200)}` }
+  } catch (e) {
+    return { delivered: false, status: 'failed', error: e.message }
+  }
+}
+
+export async function notifyUserJS(supabase, userId, { title, body, eventType = 'schedule_update', preferredChannel = null }) {
+  const meta = await getUserMeta(supabase, userId)
+  const logs = Array.isArray(meta.notification_logs) ? [...meta.notification_logs] : []
+  const nowIso = new Date().toISOString()
+
+  const inApp = {
+    id: `notif-${Date.now()}`,
+    user_id: userId,
+    channel: 'in_app',
+    recipient: userId,
+    title,
+    body,
+    event_type: eventType,
+    status: 'sent',
+    read_at: null,
+    created_at: nowIso,
+  }
+  logs.unshift(inApp)
+
+  const results = [{ channel: 'in_app', delivered: true, status: 'sent', id: inApp.id }]
+  let externalDelivered = false
+
+  if (meta.phone_number && meta.phone_verified) {
+    const ch = preferredChannel || meta.notification_channel || 'whatsapp'
+    const extRes = await deliverExternalNotificationJS(meta.phone_number, `Chrona — ${title}\n${body}`, ch)
+    logs.unshift({
+      id: `notif-ext-${Date.now()}`,
+      user_id: userId,
+      channel: ch,
+      recipient: meta.phone_number,
+      title,
+      body,
+      event_type: eventType,
+      status: extRes.status,
+      provider_message_id: extRes.provider_message_id || null,
+      error_detail: extRes.error || null,
+      read_at: null,
+      created_at: nowIso,
+    })
+    results.push({ channel: ch, recipient: meta.phone_number, ...extRes })
+    if (extRes.delivered) externalDelivered = true
+  }
+
+  const whUrl = meta?.integrations?.webhook?.config?.webhook_url
+  if (whUrl) {
+    try {
+      const r = await fetch(whUrl, {
+        method: 'POST',
+        headers: whUrl.includes('ntfy.sh/') ? { Title: title.slice(0, 100) } : { 'Content-Type': 'application/json' },
+        body: whUrl.includes('ntfy.sh/') ? body : JSON.stringify({ source: 'chrona', event_type: eventType, title, body }),
+      })
+      if (r.ok) externalDelivered = true
+      results.push({ channel: 'webhook', delivered: r.ok, status: r.ok ? 'sent' : 'failed' })
+    } catch (e) {
+      results.push({ channel: 'webhook', delivered: false, status: 'failed', error: e.message })
+    }
+  }
+
+  await updateUserMeta(supabase, userId, { notification_logs: logs.slice(0, 40) })
+  return { in_app_saved: true, external_delivered: externalDelivered, results }
+}
+
+// ── Cronos Adaptive Day Repair (Vercel JS) ──────────────────────────────────
+
+function isFixedCommitmentJS(item) {
+  if (!item) return false
+  if (item.flexibility === false || item.controllability === 'external' || item.movability === 'immovable') return true
+  const tt = String(item.task_type || '').toLowerCase()
+  if (['fixed', 'exam', 'class', 'lecture', 'meeting', 'appointment', 'family', 'movie'].includes(tt)) return true
+  const tl = String(item.title || '').toLowerCase()
+  if (/(college|lecture|class|exam|midterm|final|meeting|doctor|dentist|interview|wedding)/i.test(tl) && !/(study|prep|prepare|revision|homework)/i.test(tl)) {
+    return true
+  }
+  return false
+}
+
+export async function runCronosRepairJS(supabase, userId, allItems, disruptionItem, tzCtx, { wakeTime = '07:30', sleepTime = '23:00', autoApply = true, notify = true } = {}) {
+  const active = allItems.filter((it) => it && it.status !== 'cancelled' && it.start_time && it.end_time)
+  if (disruptionItem && !active.some((it) => it.id && it.id === disruptionItem.id)) {
+    active.push(disruptionItem)
+  }
+
+  let target = disruptionItem
+  if (!target) {
+    const sorted = [...active].sort((a, b) => new Date(a.start_time) - new Date(b.start_time))
+    for (let i = 0; i < sorted.length && !target; i++) {
+      for (let j = i + 1; j < sorted.length; j++) {
+        const s1 = new Date(sorted[i].start_time).getTime(), e1 = new Date(sorted[i].end_time).getTime()
+        const s2 = new Date(sorted[j].start_time).getTime(), e2 = new Date(sorted[j].end_time).getTime()
+        if (s1 < e2 && e1 > s2) {
+          target = isFixedCommitmentJS(sorted[j]) ? sorted[j] : sorted[i]
+          break
+        }
+      }
+    }
+  }
+
+  if (!target) {
+    return { repaired: false, conflicts_detected: 0, affected_tasks: [], preserved_commitments: [], changes: [], explanation: 'No schedule conflicts or disruptions detected.' }
+  }
+
+  const targetDayStr = itemLocalDate(target, tzCtx.offsetMinutes)
+  const dayItems = active.filter((it) => itemLocalDate(it, tzCtx.offsetMinutes) === targetDayStr)
+
+  const preserved = []
+  const flexible = []
+  for (const it of dayItems) {
+    if ((target.id && it.id === target.id) || isFixedCommitmentJS(it)) preserved.push(it)
+    else flexible.push(it)
+  }
+
+  const affected = []
+  const cleanFlex = []
+  for (const ft of flexible) {
+    const fs = new Date(ft.start_time).getTime(), fe = new Date(ft.end_time).getTime()
+    const clashes = preserved.filter((p) => fs < new Date(p.end_time).getTime() && fe > new Date(p.start_time).getTime())
+    if (clashes.length > 0) affected.push({ task: ft, clashes })
+    else cleanFlex.push(ft)
+  }
+
+  if (affected.length === 0) {
+    return {
+      repaired: false,
+      conflicts_detected: 0,
+      affected_tasks: [],
+      preserved_commitments: preserved.map((p) => ({ id: p.id, title: p.title, start_time: p.start_time, end_time: p.end_time })),
+      changes: [],
+      explanation: `Detected '${target.title}' with no overlapping personal tasks.`,
+    }
+  }
+
+  const [wh, wm] = wakeTime.split(':').map(Number)
+  const [sh, sm] = sleepTime.split(':').map(Number)
+  const dayStartMs = new Date(`${targetDayStr}T${String(wh).padStart(2, '0')}:${String(wm).padStart(2, '0')}:00${tzCtx.offsetStr}`).getTime()
+  const dayEndMs = new Date(`${targetDayStr}T${String(sh).padStart(2, '0')}:${String(sm).padStart(2, '0')}:00${tzCtx.offsetStr}`).getTime()
+
+  const computeFreeDaySlots = (occupied) => {
+    const busy = occupied
+      .map((it) => [Math.max(dayStartMs, new Date(it.start_time).getTime()), Math.min(dayEndMs, new Date(it.end_time).getTime())])
+      .filter(([s, e]) => e > s)
+      .sort((a, b) => a[0] - b[0])
+    const merged = []
+    for (const [bs, be] of busy) {
+      if (merged.length && bs <= merged[merged.length - 1][1]) merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], be)
+      else merged.push([bs, be])
+    }
+    const free = []
+    let cur = dayStartMs
+    for (const [bs, be] of merged) {
+      if (bs > cur && (bs - cur) / 60000 >= 15) free.push({ start: cur, end: bs, minutes: Math.round((bs - cur) / 60000) })
+      cur = Math.max(cur, be)
+    }
+    if (dayEndMs > cur && (dayEndMs - cur) / 60000 >= 15) free.push({ start: cur, end: dayEndMs, minutes: Math.round((dayEndMs - cur) / 60000) })
+    return free
+  }
+
+  const fmtTime = (ms) => new Intl.DateTimeFormat('en-US', { timeZone: tzCtx.tzName, hour: 'numeric', minute: '2-digit' }).format(new Date(ms))
+  const freeSlotsInitial = computeFreeDaySlots([...preserved, ...cleanFlex])
+  const occupiedRunning = [...preserved, ...cleanFlex]
+  const changes = []
+
+  for (const { task, clashes } of affected) {
+    const origS = new Date(task.start_time).getTime()
+    const origE = new Date(task.end_time).getTime()
+    const durMin = Number(task.duration_minutes) || Math.max(15, Math.round((origE - origS) / 60000))
+    const durMs = durMin * 60000
+
+    const freeNow = computeFreeDaySlots(occupiedRunning).filter((s) => s.minutes >= durMin)
+    freeNow.sort((a, b) => {
+      const da = Math.abs(a.start - origS), db = Math.abs(b.start - origS)
+      if (da !== db) return da - db
+      return (a.start >= origS ? 0 : 1) - (b.start >= origS ? 0 : 1)
+    })
+
+    let newStartMs, newEndMs
+    if (freeNow.length > 0) {
+      newStartMs = freeNow[0].start
+      newEndMs = newStartMs + durMs
+    } else {
+      const fallback = findNextOpenSlot(durMin, occupiedRunning, tzCtx, origS)
+      newStartMs = new Date(fallback.startIso).getTime()
+      newEndMs = new Date(fallback.endIso).getTime()
+    }
+
+    const oldDisp = `${fmtTime(origS)}–${fmtTime(origE)}`
+    const newDisp = `${fmtTime(newStartMs)}–${fmtTime(newEndMs)}`
+    const reason = `Moved '${task.title}' from ${oldDisp} to ${newDisp} due to conflict with fixed commitment '${clashes.map((c) => c.title).join(', ')}'.`
+
+    const upd = {
+      start_time: new Date(newStartMs).toISOString(),
+      end_time: new Date(newEndMs).toISOString(),
+      status: 'rescheduled',
+      completion_note: reason,
+    }
+    if (autoApply && supabase && task.id) {
+      await supabase.from('schedule_items').update(upd).eq('id', task.id).eq('user_id', userId)
+    }
+    occupiedRunning.push({ ...task, ...upd })
+    changes.push({
+      task_id: task.id,
+      title: task.title,
+      conflicted_with: clashes.map((c) => c.title),
+      old_start: task.start_time,
+      old_end: task.end_time,
+      new_start: upd.start_time,
+      new_end: upd.end_time,
+      old_display: oldDisp,
+      new_display: newDisp,
+      priority: task.priority || 3,
+      reason,
+    })
+  }
+
+  const preservedSummary = preserved.map((p) => ({
+    id: p.id,
+    title: p.title,
+    start_time: p.start_time,
+    end_time: p.end_time,
+    display: `${fmtTime(new Date(p.start_time).getTime())}–${fmtTime(new Date(p.end_time).getTime())}`,
+  }))
+  const freeSummary = freeSlotsInitial.map((s) => ({
+    start: new Date(s.start).toISOString(),
+    end: new Date(s.end).toISOString(),
+    minutes: s.minutes,
+    display: `${fmtTime(s.start)}–${fmtTime(s.end)} (${s.minutes}m)`,
+  }))
+
+  const changesText = changes.map((c) => `Moved '${c.title}' from ${c.old_display} to ${c.new_display}.`).join(' ')
+  const explanation = `Cronos Adaptive Day Repair: Detected '${target.title}'. Preserved fixed commitments: ${preservedSummary.map((p) => `${p.title} (${p.display})`).join(', ')}. ${changesText}`
+
+  let notifRes = null
+  if (autoApply && notify) {
+    notifRes = await notifyUserJS(supabase, userId, {
+      title: `Schedule Repaired: ${target.title}`,
+      body: explanation,
+      eventType: 'cronos_repair',
+    })
+  }
+
+  if (autoApply && supabase) {
+    try {
+      await supabase.from('repair_proposals').insert({
+        user_id: userId,
+        proposals: changes,
+        accepted: true,
+        accepted_idx: 0,
+        agent_reasoning: explanation,
+      })
+    } catch {}
+  }
+
+  return {
+    repaired: true,
+    conflicts_detected: changes.length,
+    disruption: { id: target.id, title: target.title, start_time: target.start_time, end_time: target.end_time },
+    preserved_commitments: preservedSummary,
+    available_slots_found: freeSummary,
+    affected_tasks: changes.map((c) => c.title),
+    changes,
+    validation: { valid: true, errors: [] },
+    explanation,
+    notification: notifRes,
+  }
+}
+
+// ── ICS Parser / Generator (Vercel JS) ──────────────────────────────────────
+
+export function parseIcsContentJS(icsText) {
+  if (!icsText || !icsText.includes('BEGIN:VEVENT')) return []
+  const unfolded = icsText.replace(/\r?\n[ \t]/g, '')
+  const lines = unfolded.split(/\r?\n/)
+  const events = []
+  let inEv = false
+  let cur = {}
+
+  const parseDt = (val) => {
+    const v = String(val || '').trim()
+    if (!v) return null
+    const m = v.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?/)
+    if (!m) return null
+    const [, y, mo, d, hh = '09', mm = '00', ss = '00'] = m
+    return new Date(`${y}-${mo}-${d}T${hh}:${mm}:${ss}Z`).toISOString()
+  }
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (line === 'BEGIN:VEVENT') { inEv = true; cur = {}; continue }
+    if (line === 'END:VEVENT') {
+      if (inEv && cur.SUMMARY && cur.DTSTART) {
+        const sIso = parseDt(cur.DTSTART)
+        let eIso = parseDt(cur.DTEND)
+        if (sIso) {
+          if (!eIso || new Date(eIso) <= new Date(sIso)) {
+            eIso = new Date(new Date(sIso).getTime() + 3600000).toISOString()
+          }
+          events.push({
+            external_event_id: cur.UID || `${cur.SUMMARY}-${sIso}`,
+            title: cur.SUMMARY.replace(/\\,/g, ',').trim(),
+            start_time: sIso,
+            end_time: eIso,
+            duration_minutes: Math.max(15, Math.round((new Date(eIso) - new Date(sIso)) / 60000)),
+            location: (cur.LOCATION || '').replace(/\\,/g, ',').trim(),
+          })
+        }
+      }
+      inEv = false; cur = {}; continue
+    }
+    if (inEv && line.includes(':')) {
+      const idx = line.indexOf(':')
+      const key = line.slice(0, idx).split(';')[0].toUpperCase()
+      cur[key] = line.slice(idx + 1)
+    }
+  }
+  return events
+}
+
+export function generateIcsFeedJS(items) {
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Chrona AI//Schedule//EN', 'CALSCALE:GREGORIAN']
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
+  const fmt = (iso) => new Date(iso).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
+  for (const it of items || []) {
+    if (it.status === 'cancelled' || !it.start_time) continue
+    const endIso = it.end_time || new Date(new Date(it.start_time).getTime() + (it.duration_minutes || 60) * 60000).toISOString()
+    lines.push(
+      'BEGIN:VEVENT',
+      `UID:chrona-${it.id}@chrona.ai`,
+      `DTSTAMP:${stamp}`,
+      `DTSTART:${fmt(it.start_time)}`,
+      `DTEND:${fmt(endIso)}`,
+      `SUMMARY:${String(it.title || 'Chrona Task').replace(/\n/g, ' ')}`,
+      'END:VEVENT'
+    )
+  }
+  lines.push('END:VCALENDAR')
+  return lines.join('\r\n') + '\r\n'
 }
 

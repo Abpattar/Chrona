@@ -70,7 +70,7 @@ def enrichment_node(state: dict, gemini_client=None, groq_client=None) -> dict:
         return state
 
     today = datetime.now().strftime("%Y-%m-%d")
-    prompt = ENRICHMENT_PROMPT.format(today=today)
+    prompt = ENRICHMENT_PROMPT.replace("{today}", today)
 
     def _enrich_with_gemini(events_data):
         from google import genai

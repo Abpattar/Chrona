@@ -1,4 +1,4 @@
-import { setCors, getUserId, getSupabase } from '../../_lib/chrona.js'
+import { setCors, resolveUserId, getSupabase } from '../../_lib/chrona.js'
 
 export default async function handler(req, res) {
   setCors(res, 'PATCH, DELETE, OPTIONS')
@@ -11,7 +11,8 @@ export default async function handler(req, res) {
   const { id } = req.query || {}
   if (!id) return res.status(400).json({ error: 'Item id is required' })
 
-  const userId = getUserId(req)
+  const userId = await resolveUserId(req, res)
+  if (!userId) return
   const supabase = getSupabase()
   if (!supabase) return res.status(200).json({ success: true, id })
 

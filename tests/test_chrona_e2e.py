@@ -530,13 +530,16 @@ class TestChronaScenarios:
         assert "decompression break skipped" in note.lower()
 
     @pytest.mark.asyncio
-    async def test_override_break_endpoint(self):
+    async def test_override_break_endpoint(self, monkeypatch):
         """
         Test the POST /api/schedule/override-break endpoint.
         """
-        from backend.server import app, sb_post
+        from backend.server import app, sb_post, _in_memory_db
         from fastapi.testclient import TestClient
 
+        monkeypatch.setattr("backend.server.SUPABASE_URL", None)
+        monkeypatch.setattr("backend.server.UPSTASH_REDIS_URL", None)
+        _in_memory_db["schedule_items"] = []
         client = TestClient(app)
         user_id = "00000000-0000-0000-0000-000000000001"
 
@@ -1203,7 +1206,7 @@ class TestChronaScenarios:
         assert dt.date() == expected_date
         assert dt.hour == 20 and dt.minute == 0
 
-    def test_move_task_to_tomorrow_preserves_original_time_and_updates_in_place(self):
+    def test_move_task_to_tomorrow_preserves_original_time_and_updates_in_place(self, monkeypatch):
         """
         Verify moving an existing task to 'tomorrow' without repeating the clock time
         preserves the original 8:00 PM clock time and updates the existing DB row in place.
@@ -1211,6 +1214,9 @@ class TestChronaScenarios:
         from fastapi.testclient import TestClient
         from backend.server import app, _in_memory_db, _mem_cache, _parse_dt
         from datetime import datetime, timezone, timedelta
+
+        monkeypatch.setattr("backend.server.SUPABASE_URL", None)
+        monkeypatch.setattr("backend.server.UPSTASH_REDIS_URL", None)
 
         ist_tz = timezone(timedelta(hours=5, minutes=30))
         user_id = "00000000-0000-0000-0000-000000000001"
@@ -1260,7 +1266,7 @@ class TestChronaScenarios:
         assert moved_local.hour == 20 and moved_local.minute == 0, f"Expected preserved 8:00 PM, got {moved_local}"
         assert fam_items[0]["duration_minutes"] == 90
 
-    def test_multiturn_edit_with_persisted_session_and_history_endpoints(self):
+    def test_multiturn_edit_with_persisted_session_and_history_endpoints(self, monkeypatch):
         """
         Simulate switching away and back to Chat while reusing session_id:
         1. Create task in turn 1 -> saved with DB ID and history cached.
@@ -1273,6 +1279,9 @@ class TestChronaScenarios:
         from fastapi.testclient import TestClient
         from backend.server import app, _in_memory_db, _mem_cache, _parse_dt
         from datetime import datetime, timezone, timedelta
+
+        monkeypatch.setattr("backend.server.SUPABASE_URL", None)
+        monkeypatch.setattr("backend.server.UPSTASH_REDIS_URL", None)
 
         ist_tz = timezone(timedelta(hours=5, minutes=30))
         user_id = "00000000-0000-0000-0000-000000000001"

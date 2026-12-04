@@ -1,4 +1,4 @@
-import { setCors, getUserId, getSupabase } from '../_lib/chrona.js'
+import { setCors, resolveUserId, getSupabase } from '../_lib/chrona.js'
 
 export default async function handler(req, res) {
   setCors(res, 'POST, DELETE, OPTIONS')
@@ -8,7 +8,8 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' })
   }
 
-  const userId = getUserId(req)
+  const userId = await resolveUserId(req, res)
+  if (!userId) return
   const supabase = getSupabase()
   if (supabase) {
     const { error } = await supabase.from('schedule_items').delete().eq('user_id', userId)

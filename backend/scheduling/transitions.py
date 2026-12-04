@@ -16,9 +16,10 @@ Consider:
 1. Location & Commute: Where does Task A happen vs Task B? (e.g., an external event/college/venue vs studying at home). Estimate realistic travel time for the time of day, plus settling-in / freshening-up time.
 2. Preparation & Readiness: Does Task B require getting ready beforehand (showering, dressing up for a function/date, packing)? Include that BEFORE Task B starts.
 3. Cognitive & Physical Fatigue vs Natural Breaks:
-   - If Task A is mentally intense (e.g., 2h exam/study/coding) and Task B is relaxing or social (e.g., going out with friends, casual walk, dinner), Task B itself acts as a mental break—only a brief wrap-up (5-15 min) is needed unless travel is required.
+   - If Task A is a high-stress evaluation (exam, midterm, final, interview) and Task B does NOT have strict_time=true, ALWAYS enforce a 35-minute cognitive recovery break (recovery_minutes: 35, buffer_minutes: 35) unless significant external travel is also required.
+   - If Task A is moderately intense (study/coding) and Task B is relaxing or social, only a brief wrap-up (5-15 min) is needed unless travel is required.
    - If Task A is intense and Task B is ALSO intense, allow realistic mental decompression (15-30 min).
-   - If Task A is physical (gym/sports), include cooldown/shower time.
+   - If Task A is physical (gym/sports), include cooldown/shower time (15-20 min).
 4. User Autonomy & Explicit Overrides: If the user specified "no break", "strictly at X", or an exact travel duration, strictly honor their instruction.
 
 Return ONLY valid JSON:

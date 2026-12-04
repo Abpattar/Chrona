@@ -1,6 +1,6 @@
 import { IncomingForm } from 'formidable'
 import fs from 'fs'
-import { callGemini, getSupabase, getUserId, setCors } from './_lib/chrona.js'
+import { callGemini, getSupabase, resolveUserId, setCors } from './_lib/chrona.js'
 
 function getExtractionPrompt() {
   const today = new Date().toISOString().split('T')[0]
@@ -130,7 +130,8 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: 'Unsupported content type' })
     }
 
-    const userId = getUserId(req)
+    const userId = await resolveUserId(req, res)
+    if (!userId) return
     await insertIntoSupabase(extractedData, userId)
 
     return res.status(200).json({
