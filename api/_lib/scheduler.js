@@ -64,6 +64,15 @@ export function isSplittableTaskJS(item) {
   return true
 }
 
+export function isOutingOrTravelEvent(item) {
+  if (!item) return false
+  const t = String(item.task_type || '').toLowerCase()
+  const tl = String(item.title || '').toLowerCase()
+  if (/(study|prep|prepare|revision|homework|assignment)/.test(tl)) return false
+  if (['social', 'family', 'appointment', 'movie', 'outing'].includes(t)) return true
+  return /\b(party|birthday|wedding|reunion|celebration|concert|cinema|movie|doctor|dentist|clinic|hospital|shopping|errand)\b/i.test(tl)
+}
+
 export function requiredGapMinutesBetween(prevItem, nextItem) {
   if (!prevItem || !nextItem) return 0
   if (nextItem.strict_time || nextItem.skip_recovery_buffer) return 0
@@ -77,12 +86,16 @@ export function requiredGapMinutesBetween(prevItem, nextItem) {
   const pTitle = String(prevItem.title || '').toLowerCase()
   const isPrevStressfulExam =
     ['exam', 'interview'].includes(pType) ||
-    (/\b(exam|midterm|final|interview)\b/i.test(pTitle) && !/\b(study|prep|prepare|revision)\b/i.test(pTitle))
+    (/\b(exam|midterm|finals|final\s+exam|interview)\b/i.test(pTitle) && !/\b(study|prep|prepare|revision)\b/i.test(pTitle))
   if (isPrevStressfulExam) return 35
 
   const v1 = String(prevItem.venue || prevItem.location || '').trim().toLowerCase()
   const v2 = String(nextItem.venue || nextItem.location || '').trim().toLowerCase()
-  if (v1 && v2 && v1 !== v2 && v1 !== 'home' && v2 !== 'home') {
+  if (((v1 && v1 !== 'home') || (v2 && v2 !== 'home')) && v1 !== v2) {
+    return 15
+  }
+
+  if (isOutingOrTravelEvent(prevItem) || isOutingOrTravelEvent(nextItem)) {
     return 15
   }
   return 0
@@ -301,12 +314,24 @@ export function validatePlanJS(
     }
   }
 
-  // 2. Plan must not overlap any fixed or completed item
+  // 2. Plan must not overlap any fixed or completed item (+ transition/travel buffers)
   for (const p of parsedPlan) {
     for (const f of parsedFixed) {
       if (p.task_id && f.id && String(p.task_id) === String(f.id)) continue
       if (p.start < f.end && p.end > f.start) {
         errors.push(`Task '${p.title}' overlaps fixed commitment '${f.title}'`)
+      } else if (f.end <= p.start) {
+        const reqAfter = requiredGapMinutesBetween(f.raw, p.raw)
+        const gapAfter = (p.start - f.end) / 60000
+        if (gapAfter < reqAfter) {
+          errors.push(`Buffer violation: '${f.title}' -> '${p.title}' has ${Math.round(gapAfter)}m gap, needs ${reqAfter}m`)
+        }
+      } else if (p.end <= f.start) {
+        const reqBefore = requiredGapMinutesBetween(p.raw, f.raw)
+        const gapBefore = (f.start - p.end) / 60000
+        if (gapBefore < reqBefore) {
+          errors.push(`Buffer violation: '${p.title}' -> '${f.title}' has ${Math.round(gapBefore)}m gap, needs ${reqBefore}m`)
+        }
       }
     }
   }
@@ -1014,7 +1039,13 @@ export function runCronosAdaptiveRepairJS({
   const cleanFlexDay = []
   for (const ft of flexibleDay) {
     const fs = parseIsoMs(ft.start_time), fe = parseIsoMs(ft.end_time)
-    const clashes = preserved.filter((p) => fs < parseIsoMs(p.end_time) && fe > parseIsoMs(p.start_time))
+    const clashes = preserved.filter((p) => {
+      const ps = parseIsoMs(p.start_time), pe = parseIsoMs(p.end_time)
+      if (fs < pe && fe > ps) return true
+      const gAfter = requiredGapMinutesBetween(p, ft) * 60000
+      const gBefore = requiredGapMinutesBetween(ft, p) * 60000
+      return fs < pe + gAfter && fe > ps - gBefore
+    })
     const dlMs = parseIsoMs(ft.deadline)
     const missedDl = !Number.isNaN(dlMs) && fe > dlMs
     if (clashes.length > 0) {
@@ -1041,7 +1072,13 @@ export function runCronosAdaptiveRepairJS({
   const finalCleanFlexDay = []
   for (const ft of cleanFlexDay) {
     const fs = parseIsoMs(ft.start_time), fe = parseIsoMs(ft.end_time)
-    const clashes = finalCleanFlexDay.filter((cf) => fs < parseIsoMs(cf.end_time) && fe > parseIsoMs(cf.start_time))
+    const clashes = finalCleanFlexDay.filter((cf) => {
+      const cs = parseIsoMs(cf.start_time), ce = parseIsoMs(cf.end_time)
+      if (fs < ce && fe > cs) return true
+      const gAfter = requiredGapMinutesBetween(cf, ft) * 60000
+      const gBefore = requiredGapMinutesBetween(ft, cf) * 60000
+      return fs < ce + gAfter && fe > cs - gBefore
+    })
     if (clashes.length > 0) affected.push({ task: ft, clashes })
     else finalCleanFlexDay.push(ft)
   }

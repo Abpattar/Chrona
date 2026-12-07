@@ -52,14 +52,22 @@ function getMovabilityStyle(ev) {
 }
 
 function TransitionGapPill({ prevEvent, nextEvent }) {
-  const explicitReason = nextEvent.transition_reason || prevEvent.post_transition_reason
-  if (!explicitReason) return null
-
   const prevEnd = dayjs(prevEvent.end_time)
   const nextStart = dayjs(nextEvent.start_time)
   const gapMins = nextStart.diff(prevEnd, 'minute')
 
-  if (gapMins < 10 || gapMins > 90) return null
+  if (gapMins < 10 || gapMins > 45) return null
+
+  const prevType = String(prevEvent.task_type || '').toLowerCase()
+  const implicitTravel =
+    ['exam', 'interview', 'social', 'family', 'appointment', 'movie', 'outing'].includes(prevType) ||
+    /\b(party|birthday|wedding|reunion|exam|doctor|dentist|clinic)\b/i.test(prevEvent.title || '')
+
+  const explicitReason =
+    nextEvent.transition_reason ||
+    prevEvent.post_transition_reason ||
+    (implicitTravel ? 'travel & cooldown buffer' : null)
+  if (!explicitReason) return null
 
   const topOffset = ((prevEnd.hour() - START_HOUR) * HOUR_HEIGHT) + (prevEnd.minute() / 60) * HOUR_HEIGHT + 2
   const maxAvailHeight = Math.max(0, (gapMins / 60) * HOUR_HEIGHT - 4)

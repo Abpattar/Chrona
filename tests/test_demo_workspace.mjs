@@ -222,3 +222,60 @@ test('live Cronos adaptive repair on a demo Monday resolves an unexpected 17:00-
   })
   assert.equal(cyberTueChange, undefined, 'Tuesday Cybersecurity must remain unaffected by Monday disruption')
 })
+
+test('social outing or party 8-9 PM reserves 15m travel & relaxation buffer before scheduling next task (9:15 PM, not 9:00 PM)', () => {
+  const day = '2026-12-08'
+  const items = [
+    {
+      id: 'party-1',
+      title: 'Party',
+      task_type: 'social',
+      priority: 1,
+      flexibility: false,
+      splittable: false,
+      start_time: `${day}T20:00:00+05:30`,
+      end_time: `${day}T21:00:00+05:30`,
+      duration_minutes: 60,
+      status: 'scheduled',
+    },
+    {
+      id: 'gaming-1',
+      title: 'Gaming, Entertainment & Relaxation',
+      task_type: 'personal',
+      priority: 4,
+      flexibility: true,
+      splittable: true,
+      start_time: `${day}T20:45:00+05:30`,
+      end_time: `${day}T21:45:00+05:30`,
+      duration_minutes: 60,
+      status: 'scheduled',
+    },
+    {
+      id: 'sleep-prep',
+      title: 'Sleep Wind-Down',
+      task_type: 'routine',
+      priority: 2,
+      flexibility: false,
+      splittable: false,
+      start_time: `${day}T22:45:00+05:30`,
+      end_time: `${day}T23:00:00+05:30`,
+      duration_minutes: 15,
+      status: 'scheduled',
+    },
+  ]
+
+  const repair = runCronosAdaptiveRepairJS({
+    allItems: items,
+    disruptionItem: items[0],
+    userPrefs: { wake_time: '06:30', sleep_time: '23:00' },
+    tzCtx: { ...TZ_CTX, localDateStr: day, now: new Date(`${day}T18:00:00+05:30`) },
+    triggerContext: { type: 'new_commitment' },
+  })
+
+  assert.equal(repair.repaired, true)
+  assert.equal(repair.validation.valid, true)
+  const movedGaming = repair.changes.find((c) => c.task_id === 'gaming-1')
+  assert.ok(movedGaming, 'Gaming must be rescheduled after Party')
+  assert.equal(isoToLocalHhMm(movedGaming.new_start, 330), '21:15', 'Expected 15m travel/relaxation gap -> 9:15 PM start')
+  assert.equal(isoToLocalHhMm(movedGaming.new_end, 330), '22:15')
+})

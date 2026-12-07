@@ -3,6 +3,7 @@ import { GoogleGenerativeAI } from '@google/generative-ai'
 import {
   parseIsoMs,
   isFixedCommitmentJS,
+  requiredGapMinutesBetween,
   buildWorkingWindowsJS,
   detectFixedConflictsJS,
   validatePlanJS,
@@ -2126,6 +2127,10 @@ export function hasAnyOverlapJS(items = []) {
   for (let i = 0; i < timed.length; i++) {
     for (let j = i + 1; j < timed.length; j++) {
       if (timed[j].s < timed[i].e) return timed[i].it
+      const reqGap = requiredGapMinutesBetween(timed[i].it, timed[j].it)
+      if (reqGap > 0 && timed[j].s - timed[i].e < reqGap * 60000) {
+        return timed[i].it
+      }
     }
   }
   return null

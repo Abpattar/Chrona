@@ -475,8 +475,8 @@ export function buildDemoWorkspacePlan(tzCtx = { localDateStr: '2026-12-07', off
     'os_submit',
     {
       date: osSubmitDay,
-      startHhMm: '16:10',
-      duration_minutes: 45,
+      startHhMm: '16:15',
+      duration_minutes: 40,
       title: 'OS Kernel Lab Assignment Submission',
       task_type: 'study',
       priority: 1,
@@ -529,8 +529,8 @@ export function buildDemoWorkspacePlan(tzCtx = { localDateStr: '2026-12-07', off
   usedEveningDays.add(dbSubmitDay)
   addItem('db_submit', {
     date: dbSubmitDay,
-    startHhMm: '16:10',
-    duration_minutes: 50,
+    startHhMm: '16:15',
+    duration_minutes: 45,
     title: 'Database Query Tuning Report Submission',
     task_type: 'study',
     priority: 1,
@@ -545,8 +545,8 @@ export function buildDemoWorkspacePlan(tzCtx = { localDateStr: '2026-12-07', off
   usedEveningDays.add(auditSubmitDay)
   addItem('audit_submit', {
     date: auditSubmitDay,
-    startHhMm: '16:10',
-    duration_minutes: 45,
+    startHhMm: '16:15',
+    duration_minutes: 40,
     title: 'Network Security Audit Final Report Submission',
     task_type: 'study',
     priority: 1,
@@ -630,7 +630,7 @@ export function buildDemoWorkspacePlan(tzCtx = { localDateStr: '2026-12-07', off
   usedEveningDays.add(rev1Day)
   addItem('proj_review_1', {
     date: rev1Day,
-    startHhMm: '16:15',
+    startHhMm: '18:15',
     duration_minutes: 45,
     title: 'Capstone Mid-Term Architecture Review',
     task_type: 'meeting',
@@ -781,7 +781,7 @@ export function buildDemoWorkspacePlan(tzCtx = { localDateStr: '2026-12-07', off
   usedEveningDays.add(errand1Day)
   addItem('shopping_1', {
     date: errand1Day,
-    startHhMm: '19:05',
+    startHhMm: '18:30',
     duration_minutes: 45,
     title: 'Weekly Grocery & Personal Essentials Shopping',
     task_type: 'personal',
