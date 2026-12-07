@@ -139,9 +139,20 @@ def recalculate_task_metrics(item: dict, ref_time: datetime, default_deadline: d
     }
 
 
-def _place_in_day_slot(task: dict, day_slots: List[dict], prefer_time: Optional[datetime] = None) -> Optional[tuple]:
+def _place_in_day_slot(
+    task: dict,
+    day_slots: List[dict],
+    prefer_time: Optional[datetime] = None,
+    deadline_utc: Optional[datetime] = None,
+) -> Optional[tuple]:
     dur = int(task.get("duration_minutes") or 60)
-    valid = [s for s in day_slots if s["minutes"] >= dur]
+    valid = []
+    for s in day_slots:
+        if s["minutes"] < dur:
+            continue
+        if deadline_utc and (s["start"] + timedelta(minutes=dur)) > deadline_utc:
+            continue
+        valid.append(s)
     if not valid:
         return None
     if prefer_time:
@@ -155,6 +166,32 @@ def _place_in_day_slot(task: dict, day_slots: List[dict], prefer_time: Optional[
     new_s = chosen["start"]
     new_e = new_s + timedelta(minutes=dur)
     return new_s, new_e
+
+
+def detect_fixed_conflicts(fixed_items: List[dict], user_tz: timezone = timezone.utc) -> List[dict]:
+    normalized = []
+    for f in fixed_items:
+        s = _parse_iso(f.get("start_time"), user_tz)
+        e = _parse_iso(f.get("end_time"), user_tz)
+        if s and e and e > s:
+            normalized.append((s, e, f))
+    normalized.sort(key=lambda x: x[0])
+    conflicts = []
+    for i in range(len(normalized)):
+        s1, e1, a = normalized[i]
+        for j in range(i + 1, len(normalized)):
+            s2, e2, b = normalized[j]
+            if s1 < e2 and e1 > s2:
+                overlap_min = int((min(e1, e2) - max(s1, s2)).total_seconds() / 60)
+                conflicts.append({
+                    "a_id": a.get("id") or a.get("title"),
+                    "a_title": a.get("title") or "Fixed commitment",
+                    "b_id": b.get("id") or b.get("title"),
+                    "b_title": b.get("title") or "Fixed commitment",
+                    "overlap_minutes": overlap_min,
+                    "message": f"Fixed commitments overlap: '{a.get('title')}' and '{b.get('title')}' ({overlap_min}m conflict).",
+                })
+    return conflicts
 
 
 def run_cronos_day_repair(
@@ -305,31 +342,49 @@ def run_cronos_day_repair(
     ))
 
     changes = []
+    unschedulable_tasks = []
+    planned_patches = []
+    expected_durations = {}
     occupied_running = list(occupied_initial)
+    other_days_items = [
+        it for it in active
+        if _parse_iso(it["start_time"], user_tz).astimezone(user_tz).date() != target_date
+    ]
 
     for task, clashes in affected:
         orig_s = _parse_iso(task["start_time"], user_tz)
         orig_e = _parse_iso(task["end_time"], user_tz)
         dur = int(task.get("duration_minutes") or max(15, int((orig_e - orig_s).total_seconds() / 60)))
+        dl_utc = _parse_iso(task.get("deadline"), user_tz)
+        expected_durations[str(task.get("id") or task.get("title"))] = dur
 
-        # Compute remaining free slots right now
-        current_free = compute_day_free_slots(target_date, occupied_running, wake_time=wake_time, sleep_time=sleep_time, user_tz=user_tz)
-        placed = _place_in_day_slot(task, current_free, prefer_time=orig_s)
-
-        if not placed:
-            # Check next day open slots if today has no room left
-            next_day = target_date + timedelta(days=1)
-            next_day_items = [
-                it for it in active
-                if _parse_iso(it["start_time"], user_tz).astimezone(user_tz).date() == next_day
+        # Search waking-hour slots across a 7-day horizon without breaking sleep hours or deadlines
+        placed = None
+        for day_offset in range(7):
+            cand_date = target_date + timedelta(days=day_offset)
+            day_occ = [
+                it for it in (occupied_running + other_days_items)
+                if _parse_iso(it["start_time"], user_tz).astimezone(user_tz).date() == cand_date
             ]
-            next_free = compute_day_free_slots(next_day, next_day_items, wake_time=wake_time, sleep_time=sleep_time, user_tz=user_tz)
-            placed = _place_in_day_slot(task, next_free, prefer_time=orig_s + timedelta(days=1))
+            free_slots = compute_day_free_slots(cand_date, day_occ, wake_time=wake_time, sleep_time=sleep_time, user_tz=user_tz)
+            pref = orig_s + timedelta(days=day_offset)
+            placed = _place_in_day_slot(task, free_slots, prefer_time=pref, deadline_utc=dl_utc)
+            if placed:
+                break
 
         if not placed:
-            # Last resort: after end_of_day or latest item + 15m
-            latest_end = max(_parse_iso(it["end_time"], user_tz) for it in occupied_running)
-            placed = (latest_end, latest_end + timedelta(minutes=dur))
+            unschedulable_tasks.append({
+                "task_id": task.get("id"),
+                "title": task.get("title"),
+                "required_minutes": dur,
+                "deadline": dl_utc.isoformat() if dl_utc else None,
+                "reason": (
+                    f"Could not place '{task.get('title')}' ({dur}m) before deadline ({dl_utc.isoformat()}) within waking hours ({wake_time}–{sleep_time})."
+                    if dl_utc
+                    else f"No conflict-free {dur}m slot available within 7-day waking horizon ({wake_time}–{sleep_time})."
+                ),
+            })
+            continue
 
         new_s, new_e = placed
         clash_names = ", ".join(c.get("title", "commitment") for c in clashes)
@@ -358,9 +413,16 @@ def run_cronos_day_repair(
         }
         occupied_running.append(updated_task)
 
-        if auto_apply and patch_fn and task.get("id"):
-            patch_fn(
+        if task.get("id"):
+            planned_patches.append((
                 task["id"],
+                {
+                    "start_time": orig_s.isoformat(),
+                    "end_time": orig_e.isoformat(),
+                    "status": task.get("status", "scheduled"),
+                    "priority": task.get("priority", 3),
+                    "completion_note": task.get("completion_note"),
+                },
                 {
                     "start_time": new_s.isoformat(),
                     "end_time": new_e.isoformat(),
@@ -369,7 +431,7 @@ def run_cronos_day_repair(
                     "priority": updated_task["priority"],
                     "completion_note": reason,
                 },
-            )
+            ))
 
         changes.append({
             "task_id": task.get("id"),
@@ -386,17 +448,60 @@ def run_cronos_day_repair(
             "reason": reason,
         })
 
-    # Validate final plan on target_date with independent validator
-    target_plan = [
+    # Validate final plan with REAL fixed anchors, REAL working windows, and duration preservation
+    wh, wm = [int(x) for x in wake_time.split(":")]
+    sh, sm = [int(x) for x in sleep_time.split(":")]
+    working_windows = []
+    for day_offset in range(7):
+        d = target_date + timedelta(days=day_offset)
+        w_s = datetime(d.year, d.month, d.day, wh, wm, 0, tzinfo=user_tz).astimezone(timezone.utc)
+        w_e = datetime(d.year, d.month, d.day, sh, sm, 0, tzinfo=user_tz).astimezone(timezone.utc)
+        if w_e <= w_s:
+            w_e += timedelta(days=1)
+        working_windows.append({"start": w_s.isoformat(), "end": w_e.isoformat()})
+
+    fixed_anchors = [
+        {
+            "id": p.get("id") or p.get("title"),
+            "start": _parse_iso(p["start_time"], user_tz).isoformat(),
+            "end": _parse_iso(p["end_time"], user_tz).isoformat(),
+        }
+        for p in preserved
+    ]
+    flex_plan = [
         {
             "task_id": it.get("id") or it.get("title"),
             "start": _parse_iso(it["start_time"], user_tz).isoformat(),
             "end": _parse_iso(it["end_time"], user_tz).isoformat(),
+            "deadline": _parse_iso(it["deadline"], user_tz).isoformat() if it.get("deadline") else None,
         }
-        for it in occupied_running
-        if _parse_iso(it["start_time"], user_tz).astimezone(user_tz).date() == target_date
+        for it in (occupied_running + other_days_items)
+        if not is_fixed_commitment(it) and not (disruption_item and it.get("id") == disruption_item.get("id"))
     ]
-    validation = validate_plan(target_plan, [], [])
+    fixed_conflicts = detect_fixed_conflicts(preserved, user_tz=user_tz)
+    validation = validate_plan(
+        flex_plan,
+        fixed_anchors,
+        working_windows,
+        expected_durations=expected_durations,
+        check_fixed_internal=True,
+    )
+    validation["fixed_conflicts"] = fixed_conflicts
+
+    # Atomic mutation with rollback only if flexible plan passed validation
+    if auto_apply and patch_fn and planned_patches and validation.get("flex_valid", validation["valid"]):
+        applied_originals = []
+        try:
+            for tid, orig_payload, new_payload in planned_patches:
+                patch_fn(tid, new_payload)
+                applied_originals.append((tid, orig_payload))
+        except Exception:
+            for tid, orig_payload in reversed(applied_originals):
+                try:
+                    patch_fn(tid, orig_payload)
+                except Exception:
+                    pass
+            raise
 
     preserved_summary = [
         {
@@ -456,8 +561,8 @@ def run_cronos_day_repair(
         )
 
     return {
-        "repaired": True,
-        "conflicts_detected": len(changes),
+        "repaired": len(changes) > 0,
+        "conflicts_detected": len(changes) + len(unschedulable_tasks) + len(fixed_conflicts),
         "disruption": {
             "id": disruption_item.get("id") if disruption_item else None,
             "title": disruption_title,
@@ -465,9 +570,11 @@ def run_cronos_day_repair(
             "end_time": disruption_item.get("end_time") if disruption_item else None,
         },
         "preserved_commitments": preserved_summary,
+        "fixed_conflicts": fixed_conflicts,
         "available_slots_found": free_summary,
         "recalculated_tasks": recalculated_metrics,
         "affected_tasks": [c["title"] for c in changes],
+        "unschedulable_tasks": unschedulable_tasks,
         "changes": changes,
         "validation": validation,
         "explanation": explanation,

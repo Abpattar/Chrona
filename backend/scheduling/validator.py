@@ -31,7 +31,10 @@ def _parse_dt(dt_input: Any) -> datetime:
 def validate_plan(
     plan: List[Dict[str, Any]],
     fixed_items: List[Dict[str, Any]],
-    windows: List[Dict[str, Any]]
+    windows: List[Dict[str, Any]],
+    original_fixed_map: Dict[str, Dict[str, Any]] = None,
+    expected_durations: Dict[str, int] = None,
+    check_fixed_internal: bool = True,
 ) -> Dict[str, Any]:
     """
     Validate a proposed schedule plan.
@@ -57,6 +60,7 @@ def validate_plan(
                 continue
             plan_items.append({
                 "task_id": item.get("task_id", "unknown"),
+                "group_id": item.get("split_group_id") or item.get("task_id", "unknown"),
                 "start": start,
                 "end": end,
                 "deadline": _parse_dt(item["deadline"]) if item.get("deadline") else None
@@ -68,6 +72,7 @@ def validate_plan(
     for item in fixed_items:
         try:
             fixed.append({
+                "id": item.get("id") or item.get("task_id"),
                 "start": _parse_dt(item["start"]),
                 "end": _parse_dt(item["end"])
             })
@@ -117,16 +122,38 @@ def validate_plan(
         if item["deadline"] and item["end"] > item["deadline"]:
             errors.append(f"Task {item['task_id']} ends after deadline: {item['end']} > {item['deadline']}")
 
-    # 5. Check fixed items don't overlap each other
-    for i, a in enumerate(fixed):
-        for j, b in enumerate(fixed):
-            if i >= j:
-                continue
-            if a["start"] < b["end"] and a["end"] > b["start"]:
-                errors.append(f"Fixed items overlap: {a['start']}-{a['end']} vs {b['start']}-{b['end']}")
+    # 5. Check fixed items were not mutated (if original_fixed_map provided)
+    if original_fixed_map:
+        for f in fixed:
+            fid = str(f.get("id") or "")
+            if fid in original_fixed_map:
+                orig = original_fixed_map[fid]
+                if f["start"] != _parse_dt(orig["start"]) or f["end"] != _parse_dt(orig["end"]):
+                    errors.append(f"Fixed commitment {fid} was modified")
+
+    # 6. Check durations preserved (if expected_durations provided)
+    if expected_durations:
+        totals: Dict[str, float] = {}
+        for item in plan_items:
+            gid = str(item["group_id"])
+            totals[gid] = totals.get(gid, 0.0) + (item["end"] - item["start"]).total_seconds() / 60.0
+        for gid, exp_min in expected_durations.items():
+            if gid in totals and abs(totals[gid] - float(exp_min)) > 1.0:
+                errors.append(f"Task {gid} duration changed ({totals[gid]:.0f}m != {exp_min}m)")
+
+    # 7. Check fixed items don't overlap each other
+    flex_valid = len(errors) == 0
+    if check_fixed_internal:
+        for i, a in enumerate(fixed):
+            for j, b in enumerate(fixed):
+                if i >= j:
+                    continue
+                if a["start"] < b["end"] and a["end"] > b["start"]:
+                    errors.append(f"Fixed items overlap: {a['start']}-{a['end']} vs {b['start']}-{b['end']}")
 
     return {
         "valid": len(errors) == 0,
+        "flex_valid": flex_valid,
         "errors": errors
     }
 

@@ -1,6 +1,14 @@
 import { IncomingForm } from 'formidable'
 import fs from 'fs'
-import { callGemini, getSupabase, resolveUserId, setCors } from './_lib/chrona.js'
+import {
+  callGemini,
+  getSupabase,
+  getTimezoneContext,
+  resolveUserId,
+  saveExtractedTasks,
+  setCors,
+  withUserLockJS,
+} from './_lib/chrona.js'
 
 function getExtractionPrompt() {
   const today = new Date().toISOString().split('T')[0]
@@ -132,12 +140,35 @@ export default async function handler(req, res) {
 
     const userId = await resolveUserId(req, res)
     if (!userId) return
+    const tzCtx = getTimezoneContext(req)
     await insertIntoSupabase(extractedData, userId)
+
+    const scheduledRes = await withUserLockJS(userId, null, () =>
+      saveExtractedTasks(
+        getSupabase(),
+        userId,
+        [
+          {
+            title: extractedData.title,
+            category: extractedData.category || 'task',
+            task_type: extractedData.category || 'task',
+            venue: extractedData.venue || null,
+            start_time: extractedData.event_datetime || null,
+            priority: ['exam', 'meeting'].includes(String(extractedData.category || '').toLowerCase()) ? 1 : 2,
+            movability: ['exam', 'meeting'].includes(String(extractedData.category || '').toLowerCase()) ? 'immovable' : 'fluid',
+          },
+        ],
+        tzCtx
+      )
+    )
 
     return res.status(200).json({
       success: true,
       message: 'Event processed successfully',
       event: extractedData,
+      tasks_saved: scheduledRes.saved,
+      unschedulable_tasks: scheduledRes.unschedulable,
+      validation: scheduledRes.validation,
     })
   } catch (error) {
     console.error('Process event error:', error)

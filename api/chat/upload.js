@@ -9,6 +9,10 @@ import {
   callGemini,
   buildExtractionPrompt,
   saveExtractedTasks,
+  runCronosRepairJS,
+  withUserLockJS,
+  isFixedCommitmentJS,
+  fetchRawActiveScheduleItems,
 } from '../_lib/chrona.js'
 
 export const config = {
@@ -128,17 +132,31 @@ export default async function handler(req, res) {
       ? parsed
       : []
 
-    const { saved: savedTasks, repeated: repeatedTasks } = await saveExtractedTasks(
-      supabase,
-      userId,
-      extractedTasks,
-      tzCtx
-    )
+    const {
+      saved: savedTasks,
+      moved: movedTasks,
+      repeated: repeatedTasks,
+      unschedulable,
+      fixedConflicts,
+      cronosRepair,
+      validation,
+    } = await withUserLockJS(userId, null, async () => {
+      const resSave = await saveExtractedTasks(supabase, userId, extractedTasks, tzCtx)
+      let rep = null
+      if (resSave.saved.some((s) => isFixedCommitmentJS(s)) || resSave.fixedConflicts?.length > 0) {
+        const latest = await fetchRawActiveScheduleItems(supabase, userId)
+        rep = await runCronosRepairJS(supabase, userId, latest, resSave.saved.find((s) => isFixedCommitmentJS(s)) || null, tzCtx, {
+          autoApply: true,
+          notify: true,
+        })
+      }
+      return { ...resSave, cronosRepair: rep }
+    })
 
     let finalMessage = parsed?.message || ''
     let action = 'clarification'
 
-    if (savedTasks.length === 0 && repeatedTasks.length > 0) {
+    if (savedTasks.length === 0 && repeatedTasks.length > 0 && unschedulable.length === 0) {
       const list = repeatedTasks.map((t) => `• ${t.title}`).join('\n')
       finalMessage = `🔁 Repeated task${repeatedTasks.length > 1 ? 's' : ''} detected from '${fileName || 'your input'}' — already on your schedule:\n${list}\n\nNo duplicate was added.`
       action = 'repeated_task'
@@ -151,21 +169,31 @@ export default async function handler(req, res) {
         finalMessage ||
         `I've extracted and scheduled ${savedTasks.length} item(s) from '${fileName || 'your input'}'.`
       action = 'schedule_saved'
+    } else if (unschedulable.length > 0) {
+      finalMessage = unschedulable.map((u) => `⚠️ Could not schedule '${u.task?.title || u.title}': ${u.reason}`).join('\n')
+      action = 'unschedulable'
     } else {
       finalMessage =
         finalMessage ||
         `I analyzed '${fileName || 'your input'}', but couldn't find clear schedulable events. Try adding a short note with the date or time.`
+    }
+    if (cronosRepair?.explanation) {
+      finalMessage = `${finalMessage}\n\n${cronosRepair.explanation}`
     }
 
     return res.status(200).json({
       message: finalMessage,
       action,
       tasks_extracted: savedTasks,
-      tasks_saved: savedTasks,
+      tasks_saved: [...savedTasks, ...movedTasks],
       repeated_tasks: repeatedTasks,
+      unschedulable_tasks: unschedulable.map((u) => ({ title: u.task?.title || u.title, reason: u.reason })),
+      fixed_conflicts: cronosRepair?.fixed_conflicts || fixedConflicts,
+      cronos_repair: cronosRepair,
+      validation: cronosRepair?.validation || validation,
       file_name: fileName,
       clarification_needed: parsed?.clarification_needed || null,
-      schedule_trigger: savedTasks.length > 0,
+      schedule_trigger: savedTasks.length > 0 || movedTasks.length > 0,
       decomposition: null,
       quick_actions: [],
     })

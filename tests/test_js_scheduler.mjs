@@ -1,0 +1,669 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import {
+  isFixedCommitmentJS,
+  buildWorkingWindowsJS,
+  detectFixedConflictsJS,
+  validatePlanJS,
+  scheduleBatchEDFJS,
+  runCronosAdaptiveRepairJS,
+  withUserLockJS,
+  applyScheduleMutationsAtomicJS,
+} from '../api/_lib/scheduler.js'
+import {
+  saveExtractedTasks,
+  runCronosRepairJS,
+  processScheduleChatTurnJS,
+  getTimezoneContext,
+} from '../api/_lib/chrona.js'
+import chatHandler from '../api/chat.js'
+import v4Handler from '../api/v4.js'
+import itemsHandler from '../api/schedule/items.js'
+import autoReschedHandler from '../api/schedule/auto-reschedule.js'
+
+const BASE_TZ = getTimezoneContext(
+  { headers: { 'x-timezone': 'Asia/Kolkata', 'x-timezone-offset': '330' } },
+  {}
+)
+
+function futureDayStr(daysAhead = 2) {
+  const ms = Date.now() + daysAhead * 86400000 + BASE_TZ.offsetMinutes * 60000
+  return new Date(ms).toISOString().slice(0, 10)
+}
+
+function isoAt(dayStr, hhmm) {
+  return new Date(`${dayStr}T${hhmm}:00${BASE_TZ.offsetStr}`).toISOString()
+}
+
+function makeDayTz(dayStr, hhmm = '05:30') {
+  return {
+    ...BASE_TZ,
+    now: new Date(isoAt(dayStr, hhmm)),
+    localDateStr: dayStr,
+  }
+}
+
+async function withMockSupabaseHttpServer(initialRows, fn) {
+  const rows = initialRows.map((r, i) => ({ id: r.id || `http-${i + 1}`, ...r }))
+  const meta = { wake_time: '06:00', sleep_time: '23:00', unavailable_windows: [], rescheduled_task_ids: [], repair_logs: [] }
+  let seq = 200
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const raw = Buffer.concat(chunks).toString('utf8')
+    const body = raw ? JSON.parse(raw) : null
+    const accept = String(req.headers.accept || '')
+    const wantSingle = accept.includes('application/vnd.pgrst.object+json')
+
+    if (u.pathname.startsWith('/auth/v1/admin/users/')) {
+      if (req.method === 'PUT') Object.assign(meta, body?.user_metadata || {})
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ user: { id: 'u-1', user_metadata: meta } }))
+      return
+    }
+
+    if (u.pathname === '/rest/v1/schedule_items') {
+      const filters = []
+      for (const [k, v] of u.searchParams.entries()) {
+        if (k === 'select' || k === 'order' || k === 'limit') continue
+        if (v.startsWith('eq.')) filters.push((r) => String(r[k]) === v.slice(3))
+        else if (v.startsWith('neq.')) filters.push((r) => String(r[k]) !== v.slice(4))
+        else if (v.startsWith('in.(') && v.endsWith(')')) {
+          const vals = new Set(v.slice(4, -1).split(','))
+          filters.push((r) => vals.has(String(r[k])))
+        }
+      }
+      const match = (r) => filters.every((f) => f(r))
+
+      if (req.method === 'GET') {
+        const out = rows.filter(match)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(wantSingle ? out[0] || null : out))
+        return
+      }
+      if (req.method === 'POST') {
+        const arr = Array.isArray(body) ? body : [body]
+        const inserted = arr.map((it) => {
+          const r = { id: it.id || `http-row-${++seq}`, ...it }
+          rows.push(r)
+          return r
+        })
+        res.writeHead(201, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(wantSingle ? inserted[0] : inserted))
+        return
+      }
+      if (req.method === 'PATCH') {
+        const updated = []
+        for (let i = 0; i < rows.length; i++) {
+          if (match(rows[i])) {
+            rows[i] = { ...rows[i], ...body }
+            updated.push(rows[i])
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(wantSingle ? updated[0] || null : updated))
+        return
+      }
+      if (req.method === 'DELETE') {
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if (match(rows[i])) rows.splice(i, 1)
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify([]))
+        return
+      }
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify([]))
+  })
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  const oldUrl = process.env.SUPABASE_URL
+  const oldKey = process.env.SUPABASE_SERVICE_KEY
+  process.env.SUPABASE_URL = `http://127.0.0.1:${port}`
+  process.env.SUPABASE_SERVICE_KEY = 'test-service-key'
+  try {
+    return await fn(rows)
+  } finally {
+    process.env.SUPABASE_URL = oldUrl
+    process.env.SUPABASE_SERVICE_KEY = oldKey
+    await new Promise((resolve) => server.close(resolve))
+  }
+}
+
+function createMockSupabase({ initialRows = [], failOnOp = null } = {}) {
+  const state = {
+    rows: initialRows.map((r, idx) => ({ id: r.id || `row-${idx + 1}`, ...r })),
+    repairs: [],
+    notifications: [],
+    meta: {
+      wake_time: '06:00',
+      sleep_time: '23:00',
+      unavailable_windows: [],
+      rescheduled_task_ids: [],
+      repair_logs: [],
+    },
+    nextId: 100,
+  }
+
+  class QueryBuilder {
+    constructor(table) {
+      this.table = table
+      this.mode = 'select'
+      this.filters = []
+      this.payload = null
+      this.expectSingle = false
+    }
+    select() {
+      return this
+    }
+    eq(col, val) {
+      this.filters.push((r) => r[col] === val)
+      return this
+    }
+    neq(col, val) {
+      this.filters.push((r) => r[col] !== val)
+      return this
+    }
+    in(col, arr) {
+      const set = new Set(arr)
+      this.filters.push((r) => set.has(r[col]))
+      return this
+    }
+    order() {
+      return this
+    }
+    limit() {
+      return this
+    }
+    insert(obj) {
+      this.mode = 'insert'
+      this.payload = obj
+      return this
+    }
+    update(patch) {
+      this.mode = 'update'
+      this.payload = patch
+      return this
+    }
+    delete() {
+      this.mode = 'delete'
+      return this
+    }
+    single() {
+      this.expectSingle = true
+      return this.exec()
+    }
+    maybeSingle() {
+      this.expectSingle = true
+      return this.exec()
+    }
+    then(resolve, reject) {
+      return this.exec().then(resolve, reject)
+    }
+    async exec() {
+      if (failOnOp && failOnOp(this.table, this.mode, this.payload)) {
+        return { data: null, error: { message: `Injected ${this.mode} failure on ${this.table}` } }
+      }
+      if (this.table !== 'schedule_items') {
+        if (this.table === 'repair_proposals' && this.mode === 'insert') state.repairs.push(this.payload)
+        if (this.table === 'notifications' && this.mode === 'insert') state.notifications.push(this.payload)
+        return { data: this.expectSingle ? null : [], error: null }
+      }
+      const matches = (r) => this.filters.every((fn) => fn(r))
+      if (this.mode === 'select') {
+        const out = state.rows.filter(matches).map((r) => ({ ...r }))
+        return { data: this.expectSingle ? out[0] || null : out, error: null }
+      }
+      if (this.mode === 'insert') {
+        const arr = Array.isArray(this.payload) ? this.payload : [this.payload]
+        const inserted = arr.map((item) => {
+          const row = { id: item.id || `gen-${++state.nextId}`, ...item }
+          state.rows.push(row)
+          return { ...row }
+        })
+        return { data: this.expectSingle ? inserted[0] : inserted, error: null }
+      }
+      if (this.mode === 'update') {
+        const updated = []
+        state.rows = state.rows.map((r) => {
+          if (matches(r)) {
+            const next = { ...r, ...this.payload }
+            updated.push({ ...next })
+            return next
+          }
+          return r
+        })
+        return { data: this.expectSingle ? updated[0] || null : updated, error: null }
+      }
+      if (this.mode === 'delete') {
+        state.rows = state.rows.filter((r) => !matches(r))
+        return { data: null, error: null }
+      }
+      return { data: null, error: null }
+    }
+  }
+
+  return {
+    state,
+    auth: {
+      admin: {
+        async getUserById() {
+          return { data: { user: { id: 'u-1', user_metadata: state.meta } }, error: null }
+        },
+        async updateUserById(_uid, { user_metadata }) {
+          state.meta = { ...state.meta, ...user_metadata }
+          return { data: { user: { user_metadata: state.meta } }, error: null }
+        },
+      },
+    },
+    from(table) {
+      return new QueryBuilder(table)
+    },
+  }
+}
+
+function makeRes() {
+  const out = { statusCode: 200, body: null, headers: {} }
+  const res = {
+    setHeader(k, v) { out.headers[k] = v },
+    status(c) { out.statusCode = c; return res },
+    json(b) { out.body = b; return res },
+    end() { return res },
+  }
+  return { res, out }
+}
+
+test('Scenario 1: Mandatory Acceptance Test — College 9-4, Gym 5-6, Study 7-8 + Meeting 5-6 -> Gym moves 6-7 (Live HTTP API handler)', async () => {
+  const day = futureDayStr(2)
+  const initialRows = [
+    {
+      id: 'col-1',
+      user_id: 'u-1',
+      title: 'College',
+      task_type: 'class',
+      start_time: isoAt(day, '09:00'),
+      end_time: isoAt(day, '16:00'),
+      priority: 1,
+      flexibility: false,
+      status: 'scheduled',
+    },
+    {
+      id: 'gym-1',
+      user_id: 'u-1',
+      title: 'Gym',
+      task_type: 'workout',
+      start_time: isoAt(day, '17:00'),
+      end_time: isoAt(day, '18:00'),
+      priority: 3,
+      flexibility: true,
+      status: 'scheduled',
+    },
+    {
+      id: 'stu-1',
+      user_id: 'u-1',
+      title: 'Study Session',
+      task_type: 'study',
+      start_time: isoAt(day, '19:00'),
+      end_time: isoAt(day, '20:00'),
+      priority: 2,
+      flexibility: true,
+      status: 'scheduled',
+    },
+  ]
+
+  await withMockSupabaseHttpServer(initialRows, async (rows) => {
+    const req = {
+      method: 'POST',
+      url: '/api/v4?route=repair/cronos',
+      headers: { 'x-user-id': 'u-1', 'x-timezone': 'Asia/Kolkata', 'x-timezone-offset': '330' },
+      body: {
+        disruption_title: 'Unexpected Meeting',
+        disruption_start: isoAt(day, '17:00'),
+        disruption_end: isoAt(day, '18:00'),
+        task_type: 'meeting',
+        auto_apply: true,
+        notify: false,
+      },
+    }
+    const { res, out } = makeRes()
+    await v4Handler(req, res)
+
+    assert.equal(out.statusCode, 200)
+    assert.equal(out.body.repaired, true)
+    assert.equal(out.body.validation.valid, true)
+    assert.equal(out.body.changes.length, 1)
+    assert.equal(out.body.changes[0].title, 'Gym')
+    assert.equal(new Date(out.body.changes[0].new_start).getTime(), new Date(isoAt(day, '18:00')).getTime())
+    assert.equal(new Date(out.body.changes[0].new_end).getTime(), new Date(isoAt(day, '19:00')).getTime())
+
+    const col = rows.find((r) => r.id === 'col-1')
+    const stu = rows.find((r) => r.id === 'stu-1')
+    const gym = rows.find((r) => r.id === 'gym-1')
+    assert.equal(col.start_time, isoAt(day, '09:00'))
+    assert.equal(stu.start_time, isoAt(day, '19:00'))
+    assert.equal(gym.start_time, isoAt(day, '18:00'))
+    assert.equal(gym.end_time, isoAt(day, '19:00'))
+  })
+})
+
+test('Scenario 2: Multi-task command & identical Chat vs Voice execution', async () => {
+  const day = futureDayStr(3)
+  const tz = makeDayTz(day, '05:30')
+  const originalFetch = globalThis.fetch
+  const oldGroq = process.env.GROQ_API_KEY
+  const oldGem = process.env.GEMINI_API_KEY
+  process.env.GROQ_API_KEY = 'mock-groq-key'
+  process.env.GEMINI_API_KEY = ''
+
+  const mockAiPayload = {
+    message: 'Scheduled all 4 tasks for tomorrow.',
+    operations: [],
+    tasks: [
+      { title: 'CS Assignment', task_type: 'assignment', duration_minutes: 60, priority: 1, movability: 'fluid', deadline: isoAt(day, '21:00') },
+      { title: 'Buy Groceries', task_type: 'task', duration_minutes: 45, priority: 3, movability: 'fluid' },
+      { title: 'Prepare Lab Exam', task_type: 'study', duration_minutes: 90, priority: 1, movability: 'fluid', deadline: isoAt(day, '20:00') },
+      { title: 'Go to the Gym', task_type: 'workout', duration_minutes: 60, priority: 3, movability: 'fluid', splittable: false },
+    ],
+  }
+
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('groq.com')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { choices: [{ message: { content: JSON.stringify(mockAiPayload) } }] }
+        },
+        async text() { return '' },
+      }
+    }
+    return originalFetch(url, opts)
+  }
+
+  try {
+    const fixedSeed = {
+      id: 'cls-1',
+      user_id: 'u-1',
+      title: 'Morning Class',
+      task_type: 'class',
+      start_time: isoAt(day, '09:00'),
+      end_time: isoAt(day, '12:00'),
+      priority: 1,
+      flexibility: false,
+      status: 'scheduled',
+    }
+    const sbChat = createMockSupabase({ initialRows: [fixedSeed] })
+    const sbVoice = createMockSupabase({ initialRows: [fixedSeed] })
+
+    const textTurn = await processScheduleChatTurnJS(sbChat, 'u-1', {
+      message: 'Tomorrow I have an assignment, need to buy groceries, prepare for my lab exam and go to the gym',
+      tzCtx: tz,
+      source: 'chat',
+    })
+    const voiceTurn = await processScheduleChatTurnJS(sbVoice, 'u-1', {
+      message: 'Tomorrow I have an assignment, need to buy groceries, prepare for my lab exam and go to the gym',
+      tzCtx: tz,
+      source: 'voice',
+    })
+
+    assert.equal(textTurn.tasks_saved.length, 4)
+    assert.equal(voiceTurn.tasks_saved.length, 4)
+    assert.equal(textTurn.validation.valid, true)
+    assert.equal(voiceTurn.validation.valid, true)
+
+    const chatSlots = textTurn.tasks_saved.map((t) => [t.title, t.start_time, t.end_time])
+    const voiceSlots = voiceTurn.tasks_saved.map((t) => [t.title, t.start_time, t.end_time])
+    assert.deepEqual(chatSlots, voiceSlots)
+
+    for (const t of textTurn.tasks_saved) {
+      const s = new Date(t.start_time).getTime()
+      const e = new Date(t.end_time).getTime()
+      assert.ok(!(s < new Date(isoAt(day, '12:00')).getTime() && e > new Date(isoAt(day, '09:00')).getTime()))
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env.GROQ_API_KEY = oldGroq
+    process.env.GEMINI_API_KEY = oldGem
+  }
+})
+
+test('Scenario 3: Critical P1 deadline displaces lower-priority P4 task rather than dropping critical work', async () => {
+  const day = futureDayStr(2)
+  const tz = makeDayTz(day, '05:30')
+  const sb = createMockSupabase({
+    initialRows: [
+      { id: 'fix-am', user_id: 'u-1', title: 'College', task_type: 'class', start_time: isoAt(day, '06:00'), end_time: isoAt(day, '10:00'), priority: 1, flexibility: false, status: 'scheduled' },
+      { id: 'low-1', user_id: 'u-1', title: 'Organize Photos', task_type: 'task', start_time: isoAt(day, '10:00'), end_time: isoAt(day, '11:00'), priority: 4, flexibility: true, status: 'scheduled' },
+      { id: 'fix-pm', user_id: 'u-1', title: 'Lab Shift', task_type: 'class', start_time: isoAt(day, '11:00'), end_time: isoAt(day, '23:00'), priority: 1, flexibility: false, status: 'scheduled' },
+    ],
+  })
+
+  const res = await saveExtractedTasks(
+    sb,
+    'u-1',
+    [
+      {
+        title: 'Submit Grant Proposal',
+        task_type: 'assignment',
+        duration_minutes: 60,
+        priority: 1,
+        movability: 'fluid',
+        deadline: isoAt(day, '11:30'),
+      },
+    ],
+    tz
+  )
+
+  assert.equal(res.saved.length, 1)
+  assert.equal(res.moved.length, 1)
+  assert.equal(res.unschedulable.length, 0)
+  assert.equal(res.validation.valid, true)
+  assert.equal(res.saved[0].start_time, isoAt(day, '10:00'))
+  assert.equal(res.saved[0].end_time, isoAt(day, '11:00'))
+  assert.ok(new Date(res.moved[0].start_time).getTime() >= new Date(isoAt(futureDayStr(3), '06:00')).getTime())
+})
+
+test('Scenario 4: Insufficient available time honestly reports unschedulable instead of forcing after sleep or past deadline', async () => {
+  const day = futureDayStr(2)
+  const tz = makeDayTz(day, '05:30')
+  const sb = createMockSupabase({
+    initialRows: [
+      { id: 'f-1', user_id: 'u-1', title: 'Full Day Exam Prep', task_type: 'exam', start_time: isoAt(day, '08:00'), end_time: isoAt(day, '22:00'), priority: 1, flexibility: false, status: 'scheduled' },
+    ],
+  })
+
+  const res = await saveExtractedTasks(
+    sb,
+    'u-1',
+    [
+      {
+        title: 'Write 3h Paper',
+        task_type: 'assignment',
+        duration_minutes: 180,
+        priority: 1,
+        movability: 'fluid',
+        deadline: isoAt(day, '22:00'),
+      },
+    ],
+    tz
+  )
+
+  assert.equal(res.saved.length, 0)
+  assert.equal(res.unschedulable.length, 1)
+  assert.match(res.unschedulable[0].reason, /Insufficient/i)
+  assert.equal(sb.state.rows.length, 1)
+})
+
+test('Scenario 5: Splittable vs Non-Splittable tasks across fragmented pockets', () => {
+  const day = futureDayStr(2)
+  const tz = makeDayTz(day, '05:30')
+  const existingItems = [
+    { id: 'b1', title: 'Block 1', task_type: 'class', start_time: isoAt(day, '06:00'), end_time: isoAt(day, '10:00'), flexibility: false },
+    { id: 'b2', title: 'Block 2', task_type: 'class', start_time: isoAt(day, '10:45'), end_time: isoAt(day, '14:00'), flexibility: false },
+    { id: 'b3', title: 'Block 3', task_type: 'class', start_time: isoAt(day, '14:45'), end_time: isoAt(day, '23:00'), flexibility: false },
+  ]
+  const splitRes = scheduleBatchEDFJS({
+    existingItems,
+    incomingTasks: [
+      { title: 'Lab Report', task_type: 'assignment', duration_minutes: 90, priority: 2, movability: 'fluid', splittable: true, deadline: isoAt(day, '18:00') },
+    ],
+    tzCtx: tz,
+  })
+  assert.equal(splitRes.placements.length, 2)
+  assert.equal(splitRes.unschedulable.length, 0)
+  assert.equal(splitRes.validation.valid, true)
+  const totalMin = splitRes.placements.reduce((s, p) => s + p.duration_minutes, 0)
+  assert.equal(totalMin, 90)
+
+  const nonSplitRes = scheduleBatchEDFJS({
+    existingItems,
+    incomingTasks: [
+      { title: 'Full Mock Test', task_type: 'exam', duration_minutes: 90, priority: 1, movability: 'fluid', splittable: false, deadline: isoAt(day, '18:00') },
+    ],
+    tzCtx: tz,
+  })
+  assert.equal(nonSplitRes.placements.length, 0)
+  assert.equal(nonSplitRes.unschedulable.length, 1)
+})
+
+test('Scenario 6: Conflicting fixed commitments detected cleanly without corrupting anchors', async () => {
+  const day = futureDayStr(2)
+  const tz = makeDayTz(day, '05:30')
+  const sb = createMockSupabase({
+    initialRows: [
+      { id: 'c1', user_id: 'u-1', title: 'College', task_type: 'class', start_time: isoAt(day, '09:00'), end_time: isoAt(day, '16:00'), priority: 1, flexibility: false, status: 'scheduled' },
+      { id: 'c2', user_id: 'u-1', title: 'Dentist Appointment', task_type: 'appointment', start_time: isoAt(day, '10:00'), end_time: isoAt(day, '11:00'), priority: 1, flexibility: false, status: 'scheduled' },
+      { id: 'f1', user_id: 'u-1', title: 'Reading', task_type: 'study', start_time: isoAt(day, '10:00'), end_time: isoAt(day, '11:00'), priority: 3, flexibility: true, status: 'scheduled' },
+    ],
+  })
+
+  const res = await runCronosRepairJS(sb, 'u-1', sb.state.rows, null, tz, { autoApply: true, notify: false })
+  assert.equal(res.fixed_conflicts.length, 1)
+  assert.equal(res.validation.valid, false)
+  assert.equal(res.validation.flex_valid, true)
+  assert.equal(res.changes.length, 1)
+  assert.equal(res.changes[0].title, 'Reading')
+  assert.equal(sb.state.rows.find((r) => r.id === 'c1').start_time, isoAt(day, '09:00'))
+  assert.equal(sb.state.rows.find((r) => r.id === 'c2').start_time, isoAt(day, '10:00'))
+})
+
+test('Scenario 7: Multi-day recovery, sleep-hour enforcement, unavailable windows, and dependencies', () => {
+  const d1 = futureDayStr(2)
+  const d2 = futureDayStr(3)
+  const tz = makeDayTz(d1, '05:30')
+  const res = scheduleBatchEDFJS({
+    existingItems: [
+      { id: 'busy-d1', title: 'All Day Workshop', task_type: 'class', start_time: isoAt(d1, '08:00'), end_time: isoAt(d1, '22:00'), flexibility: false },
+    ],
+    incomingTasks: [
+      { id: 'dep-child', title: 'Final Polish', task_type: 'assignment', duration_minutes: 60, priority: 2, movability: 'fluid', depends_on: ['Research'] },
+      { id: 'dep-parent', title: 'Research', task_type: 'study', duration_minutes: 60, priority: 3, movability: 'fluid' },
+    ],
+    userPrefs: {
+      wake_time: '08:00',
+      sleep_time: '22:00',
+      unavailable_windows: [{ start: '08:00', end: '09:00' }],
+    },
+    tzCtx: tz,
+  })
+
+  assert.equal(res.placements.length, 2)
+  assert.equal(res.validation.valid, true)
+  const research = res.placements.find((p) => p.title === 'Research')
+  const polish = res.placements.find((p) => p.title === 'Final Polish')
+  assert.ok(new Date(research.start_time).getTime() >= new Date(isoAt(d2, '09:00')).getTime())
+  assert.ok(new Date(polish.start_time).getTime() >= new Date(research.end_time).getTime())
+})
+
+test('Scenario 8: Real Validator rejections, Atomic DB Rollback, Per-User Locking & Manual API parity', async () => {
+  const day = futureDayStr(2)
+  const tz = makeDayTz(day, '05:30')
+  const win = [{ start: isoAt(day, '07:00'), end: isoAt(day, '22:00') }]
+  const bad = validatePlanJS(
+    [
+      { task_id: 'a', start_time: isoAt(day, '21:30'), end_time: isoAt(day, '22:30'), deadline: isoAt(day, '22:00') },
+      { task_id: 'b', start_time: isoAt(day, '21:45'), end_time: isoAt(day, '22:15') },
+    ],
+    [],
+    win,
+    { expectedDurations: { a: 90 } }
+  )
+  assert.equal(bad.valid, false)
+  assert.ok(bad.errors.length >= 4)
+
+  const origRow = {
+    id: 'orig-1',
+    user_id: 'u-1',
+    title: 'Original Task',
+    task_type: 'task',
+    start_time: isoAt(day, '10:00'),
+    end_time: isoAt(day, '11:00'),
+    status: 'scheduled',
+  }
+  const sbFail = createMockSupabase({
+    initialRows: [origRow],
+    failOnOp: (table, mode) => table === 'schedule_items' && mode === 'insert',
+  })
+  await assert.rejects(() =>
+    applyScheduleMutationsAtomicJS(sbFail, 'u-1', {
+      updates: [{ id: 'orig-1', patch: { start_time: isoAt(day, '14:00'), end_time: isoAt(day, '15:00') } }],
+      inserts: [{ title: 'Boom', start_time: isoAt(day, '16:00'), end_time: isoAt(day, '17:00') }],
+      deletes: [],
+    })
+  )
+  assert.equal(sbFail.state.rows[0].start_time, isoAt(day, '10:00'))
+
+  const trace = []
+  await Promise.all([
+    withUserLockJS('u-lock', null, async () => {
+      trace.push('1-start')
+      await new Promise((r) => setTimeout(r, 20))
+      trace.push('1-end')
+    }),
+    withUserLockJS('u-lock', null, async () => {
+      trace.push('2-start')
+      await new Promise((r) => setTimeout(r, 5))
+      trace.push('2-end')
+    }),
+  ])
+  assert.deepEqual(trace, ['1-start', '1-end', '2-start', '2-end'])
+
+  const sbManual = createMockSupabase({
+    initialRows: [{ id: 'x1', user_id: 'u-1', title: 'Busy', task_type: 'class', start_time: isoAt(day, '06:00'), end_time: isoAt(day, '23:00'), flexibility: false, status: 'scheduled' }],
+  })
+  const unplaceable = await saveExtractedTasks(
+    sbManual,
+    'u-1',
+    [{ title: 'Impossible Manual Task', duration_minutes: 60, deadline: isoAt(day, '20:00') }],
+    tz
+  )
+  assert.equal(unplaceable.saved.length, 0)
+  assert.equal(unplaceable.unschedulable.length, 1)
+
+  // Live HTTP API parity for POST /api/schedule/items + auto-reschedule
+  await withMockSupabaseHttpServer(
+    [{ id: 'p-fix', user_id: 'u-1', title: 'Morning Seminar', task_type: 'class', start_time: isoAt(futureDayStr(0), '06:00'), end_time: isoAt(futureDayStr(0), '23:00'), flexibility: false, status: 'scheduled' }],
+    async () => {
+      const reqItem = {
+        method: 'POST',
+        headers: { 'x-user-id': 'u-1', 'x-timezone': 'Asia/Kolkata', 'x-timezone-offset': '330' },
+        body: { title: 'Manual Task', duration_minutes: 60, priority: 2 },
+      }
+      const { res, out } = makeRes()
+      await itemsHandler(reqItem, res)
+      assert.equal(out.statusCode, 200)
+      assert.equal(out.body.success, true)
+      assert.equal(out.body.validation.valid, true)
+      assert.ok(new Date(out.body.item.start_time).getTime() >= new Date(isoAt(futureDayStr(1), '06:00')).getTime())
+    }
+  )
+
+  assert.equal(typeof chatHandler, 'function')
+  assert.equal(typeof autoReschedHandler, 'function')
+})

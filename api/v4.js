@@ -18,6 +18,13 @@ import {
   notifyUserJS,
   checkTaskRemindersJS,
   runCronosRepairJS,
+  runCronosAdaptiveRepairJS,
+  processScheduleChatTurnJS,
+  withUserLockJS,
+  applyScheduleMutationsAtomicJS,
+  toDbScheduleRow,
+  toDbSchedulePatch,
+  isFixedCommitmentJS,
   parseIcsContentJS,
   generateIcsFeedJS,
   fetchRawActiveScheduleItems,
@@ -65,6 +72,11 @@ function getSlugPath(req) {
   const s = req.query?.slug
   if (Array.isArray(s)) return s.join('/').replace(/^\/+|\/+$/g, '')
   if (typeof s === 'string' && s.trim()) return s.trim().replace(/^\/+|\/+$/g, '')
+  try {
+    const u = new URL(req.url || '/', 'http://localhost')
+    const qr = u.searchParams.get('route') || u.searchParams.get('slug')
+    if (qr && qr.trim()) return qr.trim().replace(/^\/+|\/+$/g, '')
+  } catch {}
   const urlPath = (req.url || '').split('?')[0]
   return urlPath.replace(/^\/api\/(?:v4\/)?/, '').replace(/^\/+|\/+$/g, '')
 }
@@ -531,79 +543,231 @@ export default async function handler(req, res) {
         return res.status(200).json({ success: true, transcript, provider })
       }
 
-      const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
-      const promptItems = deduplicateScheduleItems(rawItems, tzCtx.offsetMinutes)
-      const parsed = await callGemini({
-        parts: [{ text: buildChatAgentPrompt(tzCtx, promptItems, transcript, []) }],
-        jsonMode: true,
+      const idempotencyKey = req.headers['idempotency-key'] || null
+      const turn = await processScheduleChatTurnJS(supabase, userId, {
+        message: transcript,
+        history: [],
+        tzCtx,
+        idempotencyKey,
+        source: 'voice',
       })
-      const { saved } = await saveExtractedTasks(supabase, userId, parsed?.tasks || [], tzCtx)
       return res.status(200).json({
         transcript,
         transcription_provider: provider,
-        message: parsed?.message || `Scheduled ${saved.length} task(s) from voice command.`,
-        tasks_saved: saved,
-        tasks_extracted: saved,
-        schedule_trigger: saved.length > 0,
+        message: turn.message,
+        action: turn.action,
+        tasks_saved: turn.tasks_saved,
+        tasks_extracted: turn.tasks_saved,
+        tasks_moved: turn.tasks_moved,
+        tasks_cancelled: turn.tasks_cancelled,
+        repeated_tasks: turn.repeated_tasks,
+        unschedulable_tasks: turn.unschedulable_tasks,
+        fixed_conflicts: turn.fixed_conflicts,
+        cronos_repair: turn.cronos_repair,
+        validation: turn.validation,
+        schedule_trigger:
+          turn.tasks_saved.length > 0 ||
+          turn.tasks_cancelled.length > 0 ||
+          Boolean(turn.cronos_repair?.repaired),
       })
     }
 
     // ── CRONOS ADAPTIVE DAY REPAIR & FIXED COMMITMENTS ───────────────────────
     if (route === 'schedule/fixed' && req.method === 'POST') {
       const body = await readJsonBody(req)
-      const { data, error } = await supabase
-        .from('schedule_items')
-        .insert({
-          user_id: userId,
-          title: body.title,
-          task_type: body.task_type || 'fixed',
-          start_time: body.start_time,
-          end_time: body.end_time,
-          priority: 1,
-          flexibility: false,
-          status: 'scheduled',
+      if (!body.title || !body.start_time || !body.end_time) {
+        return res.status(400).json({ detail: 'title, start_time, and end_time are required' })
+      }
+      const sMs = new Date(body.start_time).getTime()
+      const eMs = new Date(body.end_time).getTime()
+      if (Number.isNaN(sMs) || Number.isNaN(eMs) || eMs <= sMs) {
+        return res.status(400).json({ detail: 'Valid start_time and end_time (end_time > start_time) required' })
+      }
+      const out = await withUserLockJS(userId, body.idempotency_key || null, async () => {
+        const meta = await getUserMeta(supabase, userId).catch(() => ({}))
+        const allItems = await fetchRawActiveScheduleItems(supabase, userId)
+        const fixedPayload = toDbScheduleRow(
+          {
+            title: body.title,
+            task_type: body.task_type || 'fixed',
+            start_time: new Date(sMs).toISOString(),
+            end_time: new Date(eMs).toISOString(),
+            priority: 1,
+            flexibility: false,
+            status: 'scheduled',
+          },
+          userId
+        )
+        const preview = runCronosAdaptiveRepairJS({
+          allItems,
+          disruptionItem: { ...fixedPayload, id: `pending-fixed-${Date.now()}` },
+          userPrefs: {
+            wake_time: meta.wake_time || '06:00',
+            sleep_time: meta.sleep_time || '23:00',
+            unavailable_windows: meta.unavailable_windows || [],
+            preferred_period: meta.preferred_period || null,
+          },
+          tzCtx,
         })
-        .select()
-        .single()
-      if (error) return res.status(500).json({ detail: error.message })
-      return res.status(200).json({ success: true, item: enrichScheduleItem(data) })
+        if (preview.validation && preview.validation.flex_valid === false) {
+          throw new Error(`Repair validation failed: ${(preview.validation.errors || []).join('; ')}`)
+        }
+        const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+          inserts: [fixedPayload, ...(preview.inserts || [])],
+          updates: preview.changes
+            .filter((c) => c.task_id)
+            .map((c) => ({
+              id: c.task_id,
+              patch: toDbSchedulePatch({
+                ...(c.is_split ? { title: c.title } : {}),
+                start_time: c.new_start,
+                end_time: c.new_end,
+                status: 'rescheduled',
+                completion_note: c.reason,
+              }),
+            })),
+          deletes: [],
+        })
+        const savedFixed = mut.inserted[0] ? enrichScheduleItem(mut.inserted[0]) : enrichScheduleItem(fixedPayload)
+        if (preview.repaired) {
+          await notifyUserJS(supabase, userId, {
+            title: `Schedule Repaired: ${savedFixed.title}`,
+            body: preview.explanation,
+            eventType: 'cronos_repair',
+          })
+        }
+        return {
+          success: true,
+          item: savedFixed,
+          fixed_conflicts: preview.fixed_conflicts,
+          cronos_repair: preview,
+          validation: preview.validation,
+        }
+      })
+      return res.status(200).json(out)
     }
 
     if (route === 'repair/cronos' && req.method === 'POST') {
       const body = await readJsonBody(req)
-      const meta = await getUserMeta(supabase, userId)
-      const allItems = await fetchRawActiveScheduleItems(supabase, userId)
+      const out = await withUserLockJS(userId, body.idempotency_key || null, async () => {
+        const meta = await getUserMeta(supabase, userId)
+        const allItems = await fetchRawActiveScheduleItems(supabase, userId)
 
-      let disruptionItem = null
-      if (body.disruption_title && body.disruption_start) {
-        const sIso = new Date(body.disruption_start).toISOString()
-        const eIso = body.disruption_end ? new Date(body.disruption_end).toISOString() : new Date(new Date(sIso).getTime() + 3600000).toISOString()
-        const payload = {
-          user_id: userId,
-          title: body.disruption_title,
-          task_type: body.task_type || 'meeting',
-          start_time: sIso,
-          end_time: eIso,
-          priority: 1,
-          flexibility: false,
-          status: 'scheduled',
-          completion_note: 'Unexpected commitment preserved by Cronos',
+        let pendingDisruption = null
+        if (body.disruption_title && body.disruption_start) {
+          const sIso = new Date(body.disruption_start).toISOString()
+          const eIso = body.disruption_end ? new Date(body.disruption_end).toISOString() : new Date(new Date(sIso).getTime() + 3600000).toISOString()
+          pendingDisruption = {
+            user_id: userId,
+            title: body.disruption_title,
+            task_type: body.task_type || 'meeting',
+            start_time: sIso,
+            end_time: eIso,
+            priority: 1,
+            flexibility: false,
+            status: 'scheduled',
+            completion_note: 'Unexpected commitment preserved by Cronos',
+          }
         }
-        if (body.auto_apply !== false) {
-          const { data: inserted } = await supabase.from('schedule_items').insert(payload).select().single()
-          disruptionItem = inserted ? enrichScheduleItem(inserted) : payload
-        } else {
-          disruptionItem = payload
-        }
-      }
 
-      const result = await runCronosRepairJS(supabase, userId, allItems, disruptionItem, tzCtx, {
-        wakeTime: meta.wake_time || '07:30',
-        sleepTime: meta.sleep_time || '23:00',
-        autoApply: body.auto_apply !== false,
-        notify: body.notify !== false,
+        const autoApply = body.auto_apply !== false
+        const result = runCronosAdaptiveRepairJS({
+          allItems,
+          disruptionItem: pendingDisruption ? { ...pendingDisruption, id: `pending-dis-${Date.now()}` } : null,
+          userPrefs: {
+            wake_time: meta.wake_time || '06:00',
+            sleep_time: meta.sleep_time || '23:00',
+            unavailable_windows: meta.unavailable_windows || [],
+            preferred_period: meta.preferred_period || null,
+          },
+          tzCtx,
+        })
+
+        let notifRes = null
+        let insertedDisruption = null
+        if (autoApply) {
+          if (result.validation && result.validation.flex_valid === false) {
+            return {
+              success: false,
+              ...result,
+              applied: false,
+              explanation: `${result.explanation} Refused to mutate database because validation failed: ${(result.validation.errors || []).join('; ')}`,
+            }
+          }
+
+          const inserts = []
+          if (pendingDisruption) inserts.push(toDbScheduleRow(pendingDisruption, userId))
+          for (const ins of result.inserts || []) inserts.push(toDbScheduleRow(ins, userId))
+
+          const updates = result.changes
+            .filter((c) => c.task_id)
+            .map((c) => ({
+              id: c.task_id,
+              patch: toDbSchedulePatch({
+                ...(c.is_split ? { title: c.title } : {}),
+                start_time: c.new_start,
+                end_time: c.new_end,
+                status: 'rescheduled',
+                completion_note: c.reason,
+              }),
+            }))
+
+          if (inserts.length > 0 || updates.length > 0) {
+            const mut = await applyScheduleMutationsAtomicJS(supabase, userId, { inserts, updates, deletes: [] })
+            if (pendingDisruption && mut.inserted[0]) {
+              insertedDisruption = enrichScheduleItem(mut.inserted[0])
+            }
+          }
+
+          if (result.repaired) {
+            if (body.notify !== false) {
+              notifRes = await notifyUserJS(supabase, userId, {
+                title: `Schedule Repaired: ${result.disruption?.title || 'Schedule Update'}`,
+                body: result.explanation,
+                eventType: 'cronos_repair',
+              })
+            }
+            try {
+              const prevIds = Array.isArray(meta.rescheduled_task_ids) ? meta.rescheduled_task_ids : []
+              const newIds = [...new Set([...result.changes.map((c) => c.task_id).filter(Boolean), ...prevIds])].slice(0, 100)
+              const prevRepairs = Array.isArray(meta.repair_logs) ? meta.repair_logs : []
+              await updateUserMeta(supabase, userId, {
+                rescheduled_task_ids: newIds,
+                repair_logs: [
+                  {
+                    id: `repair-${Date.now()}`,
+                    disruption_title: result.disruption?.title || 'Disruption',
+                    explanation: result.explanation,
+                    changes: result.changes,
+                    unschedulable_tasks: result.unschedulable_tasks,
+                    fixed_conflicts: result.fixed_conflicts,
+                    created_at: new Date().toISOString(),
+                  },
+                  ...prevRepairs,
+                ].slice(0, 25),
+              })
+            } catch {}
+            try {
+              await supabase.from('repair_proposals').insert({
+                user_id: userId,
+                proposals: result.changes,
+                accepted: true,
+                accepted_idx: 0,
+                agent_reasoning: result.explanation,
+              })
+            } catch {}
+          }
+        }
+
+        return {
+          success: true,
+          ...result,
+          disruption: insertedDisruption || result.disruption,
+          applied: autoApply && (result.repaired || Boolean(insertedDisruption)),
+          notification: notifRes,
+        }
       })
-      return res.status(200).json({ success: true, ...result })
+      return res.status(out.success === false ? 422 : 200).json(out)
     }
 
     if (route === 'repair/logs' && req.method === 'GET') {
@@ -885,12 +1049,36 @@ export default async function handler(req, res) {
       const taskId = body.task_id
       if (!taskId) return res.status(400).json({ error: 'task_id is required' })
       const isComplete = route === 'tasks/complete'
+      let finalNote = body.note || (isComplete ? null : 'Deferred by user')
+      if (isComplete) {
+        try {
+          const { data: existing } = await supabase
+            .from('schedule_items')
+            .select('status, completion_note')
+            .eq('id', taskId)
+            .eq('user_id', userId)
+            .maybeSingle()
+          const curMeta = await getUserMeta(supabase, userId)
+          const prevIds = Array.isArray(curMeta.rescheduled_task_ids) ? curMeta.rescheduled_task_ids : []
+          const wasRescheduled =
+            existing?.status === 'rescheduled' ||
+            prevIds.includes(taskId) ||
+            /(?:^\[Rescheduled\]|Moved '|Auto-rescheduled|Rescheduled via)/i.test(existing?.completion_note || '')
+          if (wasRescheduled) {
+            if (!prevIds.includes(taskId)) {
+              await updateUserMeta(supabase, userId, { rescheduled_task_ids: [taskId, ...prevIds].slice(0, 100) })
+            }
+            if (!finalNote) finalNote = existing?.completion_note || '[Rescheduled] Completed'
+            else if (!finalNote.includes('[Rescheduled]')) finalNote = `[Rescheduled] ${finalNote}`
+          }
+        } catch {}
+      }
       await supabase
         .from('schedule_items')
         .update({
           status: isComplete ? 'completed' : 'skipped',
           ...(isComplete ? { actual_end: new Date().toISOString() } : {}),
-          completion_note: body.note || (isComplete ? null : 'Deferred by user'),
+          completion_note: finalNote,
         })
         .eq('id', taskId)
         .eq('user_id', userId)
@@ -905,19 +1093,39 @@ export default async function handler(req, res) {
         return res.status(200).json({ success: true, id: itemId })
       }
       const body = await readJsonBody(req)
-      const allowed = {}
-      for (const key of ['title', 'status', 'start_time', 'end_time', 'priority', 'flexibility', 'completion_note']) {
-        if (body[key] !== undefined) allowed[key] = body[key]
+      const allowed = toDbSchedulePatch({
+        title: body.title,
+        status: body.status,
+        start_time: body.start_time,
+        end_time: body.end_time,
+        deadline: body.deadline,
+        priority: body.priority !== undefined ? Math.max(1, Math.min(4, Number(body.priority) || 3)) : undefined,
+        flexibility: body.flexibility,
+        completion_note: body.completion_note,
+      })
+      if (allowed.start_time && allowed.end_time && new Date(allowed.end_time) <= new Date(allowed.start_time)) {
+        return res.status(400).json({ error: 'end_time must be after start_time' })
       }
-      const { data, error } = await supabase
-        .from('schedule_items')
-        .update(allowed)
-        .eq('id', itemId)
-        .eq('user_id', userId)
-        .select()
-        .single()
-      if (error) return res.status(500).json({ error: error.message })
-      return res.status(200).json({ success: true, item: data })
+      const out = await withUserLockJS(userId, body.idempotency_key || null, async () => {
+        const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+          inserts: [],
+          updates: [{ id: itemId, patch: allowed }],
+          deletes: [],
+        })
+        const updated = mut.updated[0]
+        if (!updated) throw new Error('Schedule item not found')
+        let cronosRepair = null
+        if (allowed.start_time || allowed.end_time || allowed.flexibility !== undefined) {
+          const allItems = await fetchRawActiveScheduleItems(supabase, userId)
+          const triggerItem = isFixedCommitmentJS(updated) ? updated : null
+          cronosRepair = await runCronosRepairJS(supabase, userId, allItems, triggerItem, tzCtx, {
+            autoApply: true,
+            notify: false,
+          })
+        }
+        return { success: true, item: enrichScheduleItem(updated), cronos_repair: cronosRepair }
+      })
+      return res.status(200).json(out)
     }
 
     return res.status(404).json({ detail: `Route not found: ${route}` })

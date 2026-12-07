@@ -2898,7 +2898,12 @@ async def auth_user_stats(user_id: str = Depends(require_auth_user)):
         else:
             upcoming_items.append(it)
 
-    rescheduled_items = [it for it in items if it.get("auto_rescheduled")]
+    rescheduled_items = [
+        it for it in items
+        if it.get("auto_rescheduled")
+        or it.get("status") == "rescheduled"
+        or re.search(r"(\[Rescheduled\]|Moved '|Auto-rescheduled|Rescheduled via)", it.get("completion_note") or "", re.I)
+    ]
     rescheduled_completed = [it for it in rescheduled_items if it.get("status") == "completed"]
     repair_logs = list_repair_logs(user_id, limit=10)
     rescheduled_count = max(len(rescheduled_items), len(repair_logs))
@@ -4675,17 +4680,34 @@ async def cronos_adaptive_repair(
             "status": "scheduled",
             "completion_note": "Unexpected commitment preserved by Cronos",
         }
-        if body.auto_apply:
-            p_resp = sb_post("schedule_items", d_payload)
-            if p_resp.status_code in (200, 201) and p_resp.json():
-                disruption_item = p_resp.json()[0] if isinstance(p_resp.json(), list) else p_resp.json()
-            else:
-                disruption_item = d_payload
-        else:
-            disruption_item = d_payload
+        disruption_item = {**d_payload, "id": f"pending-disruption-{user_id}"}
+    else:
+        d_payload = None
 
     def _patch_fn(tid: str, pdata: dict):
         sb_patch("schedule_items", pdata, params={"id": f"eq.{tid}", "user_id": f"eq.{user_id}"})
+
+    # Pre-run repair + validation before mutating DB so invalid plans never leave disruption_item dangling
+    preview = run_cronos_day_repair(
+        user_id=user_id,
+        all_items=all_items,
+        disruption_item=disruption_item,
+        wake_time=wake,
+        sleep_time=sleep,
+        user_tz=user_tz,
+        patch_fn=None,
+        notify_fn=None,
+        auto_apply=False,
+    )
+    if body.auto_apply and preview.get("validation") and not preview["validation"].get("flex_valid", preview["validation"].get("valid")):
+        raise HTTPException(422, f"Schedule repair validation failed: {preview['validation'].get('errors')}")
+
+    if body.auto_apply and d_payload is not None:
+        p_resp = sb_post("schedule_items", d_payload)
+        if p_resp.status_code in (200, 201) and p_resp.json():
+            disruption_item = p_resp.json()[0] if isinstance(p_resp.json(), list) else p_resp.json()
+        else:
+            disruption_item = d_payload
 
     result = run_cronos_day_repair(
         user_id=user_id,
@@ -4694,8 +4716,8 @@ async def cronos_adaptive_repair(
         wake_time=wake,
         sleep_time=sleep,
         user_tz=user_tz,
-        patch_fn=_patch_fn,
-        notify_fn=send_user_notification if body.notify else None,
+        patch_fn=_patch_fn if body.auto_apply else None,
+        notify_fn=send_user_notification if (body.auto_apply and body.notify) else None,
         auto_apply=body.auto_apply,
     )
     return {"success": True, **result}

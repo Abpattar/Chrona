@@ -368,5 +368,101 @@ class TestEDFAlgorithmDocs:
         assert "greedy" in doc.lower(), "Docstring should mention greedy approach"
 
 
+class TestPythonParityConstraints:
+    """Verify Python EDF, Validator, and Cronos Repair match unified constraint guarantees."""
+
+    def test_cronos_respects_sleep_hours_and_reports_unschedulable(self):
+        from scheduling.cronos_repair import run_cronos_day_repair
+        tz = timezone(timedelta(hours=5, minutes=30))
+        day = datetime(2026, 12, 10, 0, 0, tzinfo=tz)
+        all_items = [
+            {
+                "id": "fix-all",
+                "title": "All Day Conference",
+                "task_type": "meeting",
+                "start_time": day.replace(hour=7).isoformat(),
+                "end_time": day.replace(hour=22).isoformat(),
+                "priority": 1,
+                "flexibility": False,
+            },
+            {
+                "id": "flex-imp",
+                "title": "Submit Paper",
+                "task_type": "assignment",
+                "start_time": day.replace(hour=10).isoformat(),
+                "end_time": day.replace(hour=12).isoformat(),
+                "deadline": day.replace(hour=22).isoformat(),
+                "priority": 2,
+                "flexibility": True,
+                "duration_minutes": 120,
+            },
+        ]
+        res = run_cronos_day_repair(
+            user_id="u-py-1",
+            all_items=all_items,
+            wake_time="07:00",
+            sleep_time="22:00",
+            user_tz=tz,
+            auto_apply=False,
+        )
+        assert res["repaired"] is False
+        assert len(res["unschedulable_tasks"]) == 1
+        assert res["changes"] == []
+
+    def test_cronos_detects_fixed_conflicts_and_rolls_back_on_error(self):
+        from scheduling.cronos_repair import run_cronos_day_repair
+        tz = timezone.utc
+        day = datetime(2026, 12, 11, 0, 0, tzinfo=tz)
+        store = {
+            "f1": {"id": "f1", "title": "College", "task_type": "class", "start_time": day.replace(hour=9).isoformat(), "end_time": day.replace(hour=16).isoformat(), "flexibility": False},
+            "f2": {"id": "f2", "title": "Doctor", "task_type": "appointment", "start_time": day.replace(hour=10).isoformat(), "end_time": day.replace(hour=11).isoformat(), "flexibility": False},
+            "t1": {"id": "t1", "title": "Gym", "task_type": "workout", "start_time": day.replace(hour=10).isoformat(), "end_time": day.replace(hour=11).isoformat(), "flexibility": True, "duration_minutes": 60},
+            "t2": {"id": "t2", "title": "Study", "task_type": "study", "start_time": day.replace(hour=12).isoformat(), "end_time": day.replace(hour=13).isoformat(), "flexibility": True, "duration_minutes": 60},
+        }
+        calls = []
+
+        def flaky_patch(tid, payload):
+            calls.append(tid)
+            if len(calls) == 2:
+                raise RuntimeError("Injected DB write failure")
+            store[tid].update(payload)
+
+        try:
+            run_cronos_day_repair(
+                user_id="u-py-2",
+                all_items=list(store.values()),
+                wake_time="07:00",
+                sleep_time="23:00",
+                user_tz=tz,
+                patch_fn=flaky_patch,
+                auto_apply=True,
+            )
+            assert False, "Expected flaky_patch to raise"
+        except RuntimeError:
+            pass
+        # Rolled back cleanly to original start_time!
+        assert store["t1"]["start_time"] == day.replace(hour=10).isoformat()
+
+    def test_edf_dependency_ordering_and_rearrangement(self):
+        now = datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc)
+        t_dep = Task(id="outline", title="Outline", duration_minutes=60, deadline=now + timedelta(hours=6), priority=3)
+        t_main = Task(id="draft", title="Draft", duration_minutes=60, deadline=now + timedelta(hours=6), priority=2, depends_on=["outline"])
+        slots = [TimeSlot(start=now, end=now + timedelta(hours=4))]
+        res = EDFScheduler().schedule([t_main, t_dep], slots, from_time=now)
+        by_id = {a.task.id: a for a in res.scheduled}
+        assert by_id["draft"].assigned_start >= by_id["outline"].assigned_end
+
+        # Rearrangement: lower-priority task placed first into scarce early window is displaced by urgent higher-priority task
+        early_slot = [TimeSlot(start=now, end=now + timedelta(hours=1)), TimeSlot(start=now + timedelta(hours=2), end=now + timedelta(hours=4))]
+        low = Task(id="low", title="Chores", duration_minutes=60, deadline=now + timedelta(hours=4), priority=4, depends_on=["urgent"])
+        # Without artificial dep: put low P4 with tighter window? Wait: P1 task needing early 1h slot while P4 already in scheduled:
+        p1 = Task(id="p1", title="Urgent Submission", duration_minutes=60, deadline=now + timedelta(hours=1), priority=1)
+        p4 = Task(id="p4", title="Errand", duration_minutes=60, deadline=now + timedelta(hours=4), priority=4)
+        r2 = EDFScheduler().schedule([p4, p1], early_slot, from_time=now)
+        m2 = {a.task.id: a for a in r2.scheduled}
+        assert m2["p1"].assigned_end <= now + timedelta(hours=1)
+        assert m2["p4"].assigned_start >= now + timedelta(hours=2)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -4,7 +4,13 @@ import {
   getTimezoneContext,
   getSupabase,
   enrichScheduleItem,
-  findNextOpenSlot,
+  scheduleBatchEDFJS,
+  runCronosRepairJS,
+  withUserLockJS,
+  applyScheduleMutationsAtomicJS,
+  toDbScheduleRow,
+  toDbSchedulePatch,
+  getUserMeta,
 } from '../_lib/chrona.js'
 
 function formatLocalSlot(isoStr, tzCtx) {
@@ -38,87 +44,146 @@ export default async function handler(req, res) {
   if (!userId) return
   const tzCtx = getTimezoneContext(req, body)
   const supabase = getSupabase()
+  const idempotencyKey = req.headers['idempotency-key'] || body.idempotency_key || null
 
   if (!supabase) {
     return res.status(500).json({ error: 'Database not configured', detail: 'Database not configured' })
   }
 
   try {
-    const { data: allItems, error: fetchErr } = await supabase
-      .from('schedule_items')
-      .select('*')
-      .eq('user_id', userId)
-      .neq('status', 'cancelled')
-
-    if (fetchErr) throw new Error(fetchErr.message)
-    const items = (allItems || []).map(enrichScheduleItem)
-
-    let targets = []
-    if (taskId) {
-      const found = items.find((it) => it.id === taskId)
-      if (!found) {
-        return res.status(404).json({ error: 'Task not found', detail: 'Task not found' })
-      }
-      targets = [found]
-    } else if (allUnplaced) {
-      targets = items.filter(
-        (it) => it.status === 'pending' || it.status === 'skipped' || !it.start_time
-      )
-    }
-
-    if (targets.length === 0) {
-      return res.status(200).json({
-        success: true,
-        message: 'All tasks are already placed cleanly.',
-        rescheduled_items: [],
-      })
-    }
-
-    const rescheduled = []
-    let workingList = [...items]
-
-    for (const task of targets) {
-      const others = workingList.filter((it) => it.id !== task.id)
-      const currentStartMs = task.start_time ? new Date(task.start_time).getTime() : null
-      const durMin = task.duration_minutes || 60
-      const { startIso, endIso } = findNextOpenSlot(durMin, others, tzCtx, currentStartMs)
-
-      const newNote = `Auto-rescheduled to ${formatLocalSlot(startIso, tzCtx)}`
-      const { data: updated, error: updErr } = await supabase
+    const out = await withUserLockJS(userId, idempotencyKey, async () => {
+      const { data: allItems, error: fetchErr } = await supabase
         .from('schedule_items')
-        .update({
-          start_time: startIso,
-          end_time: endIso,
-          status: 'scheduled',
-          completion_note: newNote,
-        })
-        .eq('id', task.id)
+        .select('*')
         .eq('user_id', userId)
-        .select()
-        .single()
+        .neq('status', 'cancelled')
 
-      if (updErr) throw new Error(updErr.message)
+      if (fetchErr) throw new Error(fetchErr.message)
+      const items = (allItems || []).map(enrichScheduleItem)
 
-      const enriched = enrichScheduleItem(updated)
-      workingList = [...others, enriched]
-      rescheduled.push({
-        ...enriched,
-        task_id: enriched.id,
-        rescheduled_to: startIso,
-        auto_rescheduled: true,
+      let targets = []
+      if (taskId) {
+        const found = items.find((it) => it.id === taskId)
+        if (!found) {
+          return { status: 404, body: { error: 'Task not found', detail: 'Task not found' } }
+        }
+        targets = [found]
+      } else if (allUnplaced) {
+        targets = items.filter(
+          (it) => it.status === 'pending' || it.status === 'skipped' || !it.start_time
+        )
+      }
+
+      if (targets.length === 0) {
+        const repair = await runCronosRepairJS(supabase, userId, items, null, tzCtx, {
+          autoApply: true,
+          notify: true,
+        })
+        return {
+          status: 200,
+          body: {
+            success: true,
+            message: repair.repaired ? repair.explanation : 'All tasks are already placed cleanly.',
+            rescheduled_items: (repair.changes || []).map((c) => ({
+              id: c.task_id,
+              task_id: c.task_id,
+              title: c.title,
+              start_time: c.new_start,
+              end_time: c.new_end,
+              auto_rescheduled: true,
+            })),
+            unschedulable_tasks: repair.unschedulable_tasks || [],
+            validation: repair.validation,
+          },
+        }
+      }
+
+      const targetIds = new Set(targets.map((t) => t.id))
+      const anchoredItems = items.filter((it) => !targetIds.has(it.id))
+      const userPrefs = await getUserMeta(supabase, userId).catch(() => ({}))
+
+      const plan = scheduleBatchEDFJS({
+        existingItems: anchoredItems,
+        incomingTasks: targets.map((t) => ({
+          ...t,
+          preferred_start: null,
+          start_time: null,
+          end_time: null,
+          duration_minutes: t.duration_minutes || 60,
+        })),
+        userPrefs,
+        tzCtx,
       })
-    }
 
-    const msg =
-      rescheduled.length === 1
-        ? `Rescheduled "${rescheduled[0].title}" to ${formatLocalSlot(rescheduled[0].start_time, tzCtx)} ⚡`
-        : `Rescheduled ${rescheduled.length} task(s) into open focus slots ⚡`
+      if (plan.validation && plan.validation.flex_valid === false) {
+        throw new Error(`Validation failed: ${(plan.validation.errors || []).join('; ')}`)
+      }
 
-    return res.status(200).json({
-      success: true,
-      message: msg,
-      rescheduled_items: rescheduled,
+      const updates = []
+      const inserts = []
+      const byOrigId = new Map()
+      for (const p of plan.placements) {
+        const origId = p.parent_task_id || p.id
+        if (origId && !byOrigId.has(origId)) {
+          byOrigId.set(origId, true)
+          updates.push({
+            id: origId,
+            patch: toDbSchedulePatch({
+              ...(p.is_split_part ? { title: p.title } : {}),
+              start_time: p.start_time,
+              end_time: p.end_time,
+              status: 'rescheduled',
+              completion_note: `Auto-rescheduled to ${formatLocalSlot(p.start_time, tzCtx)}`,
+            }),
+          })
+        } else {
+          inserts.push(toDbScheduleRow({ ...p, status: 'rescheduled', completion_note: `Split auto-rescheduled` }, userId))
+        }
+      }
+      for (const m of plan.movedExisting) {
+        if (m.id) {
+          updates.push({
+            id: m.id,
+            patch: toDbSchedulePatch({
+              start_time: m.start_time,
+              end_time: m.end_time,
+              status: 'rescheduled',
+              completion_note: m.completion_note,
+            }),
+          })
+        }
+      }
+
+      const mut = await applyScheduleMutationsAtomicJS(supabase, userId, { inserts, updates, deletes: [] })
+      const rescheduled = [...mut.updated, ...mut.inserted].map((row) => ({
+        ...enrichScheduleItem(row),
+        task_id: row.id,
+        rescheduled_to: row.start_time,
+        auto_rescheduled: true,
+      }))
+
+      const msg =
+        rescheduled.length === 1
+          ? `Rescheduled "${rescheduled[0].title}" to ${formatLocalSlot(rescheduled[0].start_time, tzCtx)} ⚡`
+          : rescheduled.length > 1
+          ? `Rescheduled ${rescheduled.length} task(s) into open focus slots ⚡`
+          : plan.unschedulable.length > 0
+          ? `Could not reschedule ${plan.unschedulable.length} task(s): ${plan.unschedulable.map((u) => u.reason).join('; ')}`
+          : 'No tasks changed.'
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          message: msg,
+          rescheduled_items: rescheduled,
+          unschedulable_tasks: plan.unschedulable,
+          validation: plan.validation,
+        },
+      }
     })
+
+    return res.status(out.status).json(out.body)
   } catch (err) {
     console.error('auto-reschedule error:', err)
     return res.status(500).json({
