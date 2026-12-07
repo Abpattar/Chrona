@@ -484,7 +484,7 @@ export default function SettingsModal({ initialTab = 'status', onClose }) {
                         Save Profile Changes
                       </button>
 
-                      {user?.is_demo_workspace && (
+                      {(user?.is_demo_workspace || ['demo@chrona.app', 'fatedneo@gmail.com'].includes(String(user?.email || '').toLowerCase())) && (
                         <button
                           type="button"
                           disabled={resettingDemo}

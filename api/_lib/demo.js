@@ -21,15 +21,18 @@ import {
 import {
   fetchRawActiveScheduleItems,
   getUserMeta,
+  updateUserMeta,
 } from './chrona.js'
 
 export const DEMO_EMAIL = 'demo@chrona.app'
+export const NEO_DEMO_EMAIL = 'fatedneo@gmail.com'
+export const DEMO_WORKSPACE_EMAILS = new Set([DEMO_EMAIL, NEO_DEMO_EMAIL])
 export const DEMO_DISPLAY_NAME = 'Alex Rivera (Chrona Demo)'
 export const DEMO_HORIZON_DAYS = 90
 
 export function isDemoWorkspaceUser(userOrMeta = null, email = '') {
   const resolvedEmail = String(email || userOrMeta?.email || '').trim().toLowerCase()
-  if (resolvedEmail === DEMO_EMAIL) return true
+  if (DEMO_WORKSPACE_EMAILS.has(resolvedEmail)) return true
   if (userOrMeta?.is_demo_workspace === true) return true
   if (userOrMeta?.user_metadata?.is_demo_workspace === true) return true
   return false
@@ -955,6 +958,13 @@ export async function resetDemoWorkspaceJS(supabase, userId, tzCtx, { clearExist
       seriesOps,
       lockKey: `user:${userId}`,
     })
+
+    await updateUserMeta(supabase, userId, {
+      is_demo_workspace: true,
+      wake_time: '06:30',
+      sleep_time: '23:00',
+      timezone: effectiveTz.timeZone,
+    }).catch(() => {})
 
     return {
       success: true,

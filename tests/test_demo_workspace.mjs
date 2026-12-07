@@ -82,6 +82,7 @@ test('demo plan uses recurrence_series engine cleanly and covers daily, weekend,
 
 test('demo workspace identity check and reset guard strictly reject non-demo accounts with 403', async () => {
   assert.equal(isDemoWorkspaceUser({ email: DEMO_EMAIL }), true)
+  assert.equal(isDemoWorkspaceUser({ email: 'fatedneo@gmail.com' }), true)
   assert.equal(isDemoWorkspaceUser({ is_demo_workspace: true }), true)
   assert.equal(isDemoWorkspaceUser({ email: 'alice@example.com', is_guest: false }), false)
   assert.equal(isDemoWorkspaceUser({ email: 'guest.abc@guest.chrona.app', is_guest: true }), false)
