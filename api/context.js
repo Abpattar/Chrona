@@ -6,6 +6,9 @@ import {
   enrichScheduleItem,
   deduplicateScheduleItems,
   fetchRawActiveScheduleItems,
+  fetchRecurrenceSeriesJS,
+  ensureRollingWindowMaterializedJS,
+  getUserMeta,
 } from './_lib/chrona.js'
 
 export default async function handler(req, res) {
@@ -23,9 +26,27 @@ export default async function handler(req, res) {
 
   if (supabase) {
     try {
-      const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
-      if (rawItems.length > 0) {
-        items = rawItems
+      const [rawItems, seriesList, meta] = await Promise.all([
+        fetchRawActiveScheduleItems(supabase, userId),
+        fetchRecurrenceSeriesJS(supabase, userId).catch(() => []),
+        getUserMeta(supabase, userId).catch(() => ({})),
+      ])
+      let effectiveRaw = rawItems
+      if (seriesList.length > 0) {
+        const roll = await ensureRollingWindowMaterializedJS(supabase, userId, {
+          rawItems,
+          seriesList,
+          userPrefs: meta,
+          tzCtx,
+          windowDays: 14,
+          alreadyLocked: false,
+        }).catch(() => null)
+        if (roll?.synced && Array.isArray(roll.rawItems)) {
+          effectiveRaw = roll.rawItems.map(enrichScheduleItem)
+        }
+      }
+      if (effectiveRaw.length > 0) {
+        items = effectiveRaw
       } else {
         const { data: evts } = await supabase
           .from('events')

@@ -164,9 +164,48 @@ function createRecurrenceSupabaseMock({ has006Table = true } = {}) {
         return { data: true, error: null }
       }
       if (rpcName === 'chrona_apply_schedule_mutations') {
+        if (!has006Table && params.p_series_ops !== undefined) {
+          return {
+            data: null,
+            error: {
+              code: 'PGRST202',
+              message: 'Could not find the function public.chrona_apply_schedule_mutations(p_deletes, p_expected_fence_token, p_idempotency_key, p_idempotency_payload, p_inserts, p_lock_key, p_series_ops, p_updates, p_user_id) in the schema cache',
+            },
+          }
+        }
         const uid = params.p_user_id
-        const snapshot = state.rows.map((r) => ({ ...r }))
+        const snapshotRows = state.rows.map((r) => ({ ...r }))
+        const snapshotSeries = state.series.map((s) => ({ ...s, exceptions: { ...(s.exceptions || {}) } }))
         try {
+          const series_updated = []
+          for (const sop of params.p_series_ops || []) {
+            const sk = String(sop.op || 'upsert').toLowerCase()
+            if (sk === 'upsert') {
+              const sr = { ...(sop.series || sop), user_id: uid, updated_at: new Date().toISOString() }
+              const idx = state.series.findIndex((x) => x.id === sr.id)
+              if (idx >= 0) state.series[idx] = { ...state.series[idx], ...sr }
+              else state.series.push({ ...sr, created_at: new Date().toISOString() })
+              series_updated.push({ ...sr })
+            } else if (sk === 'exception') {
+              const idx = state.series.findIndex((x) => x.id === sop.series_id && x.user_id === uid)
+              if (idx >= 0) {
+                const cur = state.series[idx]
+                const prev = (cur.exceptions || {})[sop.occurrence_date] || {}
+                const nextEx = { ...(cur.exceptions || {}), [sop.occurrence_date]: { ...prev, ...(sop.patch || {}), updated_at: new Date().toISOString() } }
+                const incC = sop.patch?.type === 'completed' && prev.type !== 'completed' ? 1 : 0
+                const incM = sop.patch?.type === 'missed' && prev.type !== 'missed' ? 1 : 0
+                state.series[idx] = {
+                  ...cur,
+                  exceptions: nextEx,
+                  completion_count: Number(cur.completion_count || 0) + incC,
+                  missed_count: Number(cur.missed_count || 0) + incM,
+                }
+                series_updated.push({ ...state.series[idx] })
+              }
+            } else if (sk === 'delete') {
+              state.series = state.series.filter((x) => !(x.id === sop.series_id && x.user_id === uid))
+            }
+          }
           const delSet = new Set(params.p_deletes || [])
           const deleted_ids = []
           for (let i = state.rows.length - 1; i >= 0; i--) {
@@ -179,11 +218,18 @@ function createRecurrenceSupabaseMock({ has006Table = true } = {}) {
           for (const u of params.p_updates || []) {
             const idx = state.rows.findIndex((r) => r.id === u.id && r.user_id === uid)
             if (idx < 0) throw new Error(`Row ${u.id} not found`)
-            state.rows[idx] = { ...state.rows[idx], ...(u.patch || {}) }
-            updated.push({ ...state.rows[idx] })
+            const next = { ...state.rows[idx], ...(u.patch || {}) }
+            if (next.start_time && next.end_time && new Date(next.end_time) <= new Date(next.start_time)) {
+              throw new Error('Constraint no_zero_duration violation')
+            }
+            state.rows[idx] = next
+            updated.push({ ...next })
           }
           const inserted = []
           for (const ins of params.p_inserts || []) {
+            if (ins.start_time && ins.end_time && new Date(ins.end_time) <= new Date(ins.start_time)) {
+              throw new Error('Constraint no_zero_duration violation')
+            }
             // Enforce unique partial index (series_id, occurrence_date) WHERE status <> 'cancelled'
             if (ins.series_id && ins.occurrence_date && ins.status !== 'cancelled') {
               const dup = state.rows.find(
@@ -195,9 +241,10 @@ function createRecurrenceSupabaseMock({ has006Table = true } = {}) {
             state.rows.push(row)
             inserted.push({ ...row })
           }
-          return { data: { inserted, updated, deleted_ids, deletedCount: deleted_ids.length, transaction: 'postgres_rpc' }, error: null }
+          return { data: { inserted, updated, deleted_ids, deletedCount: deleted_ids.length, series_updated, transaction: 'postgres_rpc' }, error: null }
         } catch (err) {
-          state.rows = snapshot
+          state.rows = snapshotRows
+          state.series = snapshotSeries
           return { data: null, error: { message: err.message } }
         }
       }
@@ -593,4 +640,303 @@ test('Recurrence R6: Multi-Month Algorithmic Calendar Range Projection Without D
   assert.equal(febCourse.length, 7)
   assert.equal(febCourse[0].virtual, true)
   assert.equal(febCourse[0].is_recurring, true)
+})
+
+test('Recurrence R7: Atomic PostgreSQL Transaction Rolls Back Series, Occurrences & Exceptions Together on Failure', async () => {
+  const { applyScheduleMutationsAtomicJS, makeSeriesUpsertOp, newSeriesId } = await import('../api/_lib/chrona.js')
+  const sb = createRecurrenceSupabaseMock({ has006Table: true })
+  const sid = newSeriesId()
+
+  await assert.rejects(
+    () =>
+      applyScheduleMutationsAtomicJS(sb, 'u-rec', {
+        seriesOps: [
+          makeSeriesUpsertOp({
+            id: sid,
+            title: 'Atomic Course',
+            frequency: 'daily',
+            interval_value: 1,
+            interval_unit: 'day',
+            start_date: '2026-12-07',
+            duration_minutes: 60,
+            status: 'active',
+          }),
+        ],
+        inserts: [
+          { title: 'Atomic Course', series_id: sid, occurrence_date: '2026-12-07', start_time: '2026-12-07T19:00:00+05:30', end_time: '2026-12-07T20:00:00+05:30', duration_minutes: 60 },
+          // Invalid duration triggers PostgreSQL transaction abort!
+          { title: 'Bad Row', start_time: '2026-12-07T21:00:00+05:30', end_time: '2026-12-07T20:00:00+05:30', duration_minutes: 60 },
+        ],
+      }),
+    /Constraint no_zero_duration/i
+  )
+  // BOTH recurrence_series AND schedule_items must be 100% rolled back!
+  assert.equal(sb.state.series.length, 0)
+  assert.equal(sb.state.rows.length, 0)
+})
+
+test('Recurrence R8: Automatic Rolling Materialization Over Time Progression Without Duplicates or AI Calls', async () => {
+  const { ensureRollingWindowMaterializedJS } = await import('../api/_lib/chrona.js')
+  const sb = createRecurrenceSupabaseMock({ has006Table: true })
+
+  // Day 0 (2026-12-07): create 3-month daily course -> materializes 14 days (Dec 7 .. Dec 20)
+  await saveExtractedTasks(
+    sb,
+    'u-rec',
+    [
+      {
+        title: 'Daily Algorithms',
+        task_type: 'study',
+        start_time: '2026-12-07T19:00:00+05:30',
+        end_time: '2026-12-07T20:00:00+05:30',
+        duration_minutes: 60,
+        priority: 2,
+        flexibility: true,
+        recurrence: 'daily',
+        recurrence_text: 'daily for 3 months',
+      },
+    ],
+    TZ_IST
+  )
+  assert.equal(sb.state.rows.filter((r) => r.title === 'Daily Algorithms').length, 14)
+
+  // Fast-forward 5 days to 2026-12-12 -> rolling sync automatically materializes Dec 21 .. Dec 25 (5 new rows) with ZERO AI calls!
+  const tzDay5 = {
+    ...TZ_IST,
+    now: new Date('2026-12-12T03:00:00Z'),
+    localDateStr: '2026-12-12',
+    nowDisplay: '2026-12-12 (Saturday) 08:30 +05:30',
+  }
+  const roll1 = await ensureRollingWindowMaterializedJS(sb, 'u-rec', {
+    rawItems: sb.state.rows,
+    seriesList: sb.state.series,
+    userPrefs: sb.state.meta,
+    tzCtx: tzDay5,
+    windowDays: 14,
+  })
+  assert.equal(roll1.synced, true)
+  assert.equal(roll1.inserted.length, 5) // Dec 21..Dec 25
+  assert.equal(sb.state.rows.filter((r) => r.title === 'Daily Algorithms').length, 19)
+
+  // Calling again immediately is a zero-write idempotent no-op (zero duplicates!)
+  const roll2 = await ensureRollingWindowMaterializedJS(sb, 'u-rec', {
+    rawItems: sb.state.rows,
+    seriesList: sb.state.series,
+    userPrefs: sb.state.meta,
+    tzCtx: tzDay5,
+    windowDays: 14,
+  })
+  assert.equal(roll2.synced, false)
+  assert.equal(roll2.inserted.length, 0)
+  assert.equal(sb.state.rows.filter((r) => r.title === 'Daily Algorithms').length, 19)
+})
+
+test('Recurrence R9 & R10: Month+2 Projected Scheduling & Individual Recovery + Mixed Recurring/One-Off Command + Future Deadline Conflict', async () => {
+  const { runCronosRepairJS } = await import('../api/_lib/chrona.js')
+  const sb = createRecurrenceSupabaseMock({ has006Table: true })
+
+  // Mock Gemini for mixed single-command turn
+  const origFetch = globalThis.fetch
+  const oldGem = process.env.GEMINI_API_KEY
+  process.env.GEMINI_API_KEY = 'mock-mix-gem'
+  let replyQueue = [
+    {
+      message: 'Scheduled College Lectures (weekdays), Alternate Gym (for 3 months), and Friday Project Report.',
+      operations: [],
+      tasks: [
+        {
+          title: 'College Lectures',
+          task_type: 'class',
+          movability: 'immovable',
+          flexibility: false,
+          start_time: '2026-12-07T09:00:00+05:30',
+          end_time: '2026-12-07T16:00:00+05:30',
+          duration_minutes: 420,
+          priority: 1,
+          recurrence: 'weekdays',
+        },
+        {
+          title: 'Alternate Gym',
+          task_type: 'workout',
+          movability: 'fluid',
+          flexibility: true,
+          start_time: '2026-12-07T17:00:00+05:30',
+          end_time: '2026-12-07T18:00:00+05:30',
+          duration_minutes: 60,
+          priority: 3,
+          recurrence: 'alternate_days',
+          recurrence_text: 'every alternate day for 3 months',
+        },
+        {
+          title: 'Project Report',
+          task_type: 'assignment',
+          movability: 'fluid',
+          flexibility: true,
+          start_time: null,
+          deadline: '2026-12-11T18:00:00+05:30',
+          duration_minutes: 120,
+          priority: 2,
+          splittable: false,
+        },
+      ],
+    },
+  ]
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('generativelanguage.googleapis.com')) {
+      const next = replyQueue.shift() || { message: 'Done', operations: [], tasks: [] }
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { candidates: [{ content: { parts: [{ text: JSON.stringify(next) }] } }] } },
+      }
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  }
+
+  try {
+    // 1. Mixed recurring + one-off single turn!
+    const mixRes = await processScheduleChatTurnJS(sb, 'u-rec', {
+      message: 'College weekdays 9-4, gym alternate days 5-6 for 3 months, plus finish Project Report (2h) by Friday 6pm',
+      tzCtx: TZ_IST,
+    })
+    assert.equal(mixRes.series_updated.length, 2)
+    const projReport = sb.state.rows.find((r) => r.title === 'Project Report')
+    assert.ok(projReport && projReport.start_time && projReport.end_time)
+    // Project Report must not overlap College Lectures (09:00-16:00)!
+    const prStartH = Number(new Date(new Date(projReport.start_time).getTime() + 330 * 60000).toISOString().slice(11, 13))
+    assert.ok(prStartH >= 16 || prStartH < 8)
+
+    // 2. Schedule flexible 2-hour Thesis Chapter in MONTH +2 (Mon 2027-02-01, far beyond 14-day materialized window!)
+    // Projected College Lectures occupy 09:00-16:00 Mon Feb 1, so scheduler MUST place Thesis Chapter cleanly outside 09:00-16:00!
+    const feb1Start = '2027-02-01T06:00:00+05:30'
+    const feb1ThesisRes = await saveExtractedTasks(
+      sb,
+      'u-rec',
+      [
+        {
+          title: 'Thesis Chapter Month 2',
+          task_type: 'study',
+          start_time: '2027-02-01T10:00:00+05:30', // User hopes morning 10am, which hits projected College 9-4!
+          deadline: '2027-02-01T21:00:00+05:30',
+          duration_minutes: 120,
+          priority: 2,
+          flexibility: true,
+          splittable: false,
+        },
+      ],
+      TZ_IST
+    )
+    const thesisRow = feb1ThesisRes.saved[0]
+    assert.ok(thesisRow)
+    const thStartMs = new Date(thesisRow.start_time).getTime()
+    const thEndMs = new Date(thesisRow.end_time).getTime()
+    const colStartMs = new Date('2027-02-01T09:00:00+05:30').getTime()
+    const colEndMs = new Date('2027-02-01T16:00:00+05:30').getTime()
+    // Must never overlap projected College Lectures (09:00-16:00) on 2027-02-01!
+    assert.ok(!(thStartMs < colEndMs && thEndMs > colStartMs))
+
+    // Also place a 4-hour non-splittable Workshop on Mon 2027-02-01: morning before 9am only has 3h (06:00-09:00),
+    // and Alternate Gym occupies 17:00-18:00, so it MUST jump cleanly to 18:00-22:00 AFTER both projected commitments!
+    const feb1Workshop = await saveExtractedTasks(
+      sb,
+      'u-rec',
+      [
+        {
+          title: 'Deep Research Block',
+          task_type: 'study',
+          start_time: '2027-02-01T10:00:00+05:30',
+          deadline: '2027-02-01T23:00:00+05:30',
+          duration_minutes: 240,
+          priority: 2,
+          flexibility: true,
+          splittable: false,
+        },
+      ],
+      TZ_IST
+    )
+    const wsRow = feb1Workshop.saved[0]
+    assert.ok(wsRow)
+    assert.ok(
+      new Date(wsRow.start_time).getTime() >= new Date('2027-02-01T18:00:00+05:30').getTime(),
+      `Expected 4h block placed after projected College 9-4 and Alternate Gym 5-6, got ${wsRow.start_time}`
+    )
+
+    // 3. Individual Occurrence Recovery in MONTH +2 (2027-02-01 Mon is Alternate Gym day parity 56%2=0!):
+    // Inject unexpected fixed meeting at 17:00-18:00 on 2027-02-01 -> Cronos detects projected Alternate Gym on 2027-02-01,
+    // materializes ONLY 2027-02-01 as an exception row (18:00-19:00), leaving 2027-02-03+ untouched at 17:00!
+    const gymSeries = sb.state.series.find((s) => s.title === 'Alternate Gym')
+    const feb1Repair = await runCronosRepairJS(
+      sb,
+      'u-rec',
+      sb.state.rows,
+      {
+        title: 'Feb1 Emergency Sync',
+        task_type: 'meeting',
+        flexibility: false,
+        start_time: '2027-02-01T17:00:00+05:30',
+        end_time: '2027-02-01T18:00:00+05:30',
+      },
+      TZ_IST,
+      { autoApply: true, notify: false }
+    )
+    assert.equal(feb1Repair.repaired, true)
+    const feb1GymException = sb.state.rows.find((r) => r.series_id === gymSeries.id && r.occurrence_date === '2027-02-01')
+    assert.ok(feb1GymException)
+    assert.equal(feb1GymException.is_exception, true)
+    assert.notEqual(new Date(feb1GymException.start_time).getTime(), new Date('2027-02-01T17:00:00+05:30').getTime())
+    // Verify 2027-02-03 (next alternate gym occurrence) remains untouched at 17:00!
+    const feb3Occs = expandSeriesOccurrences(gymSeries, '2027-02-03', '2027-02-03', TZ_IST)
+    assert.equal(feb3Occs.length, 1)
+    assert.equal(new Date(feb3Occs[0].start_time).getTime(), new Date('2027-02-03T17:00:00+05:30').getTime())
+    assert.equal(feb3Occs[0].is_exception, false)
+
+    // 4. Future deadline infeasibility vs projected Weekday College Lectures (7h blocked 09:00-16:00 on 2027-03-01 Mon):
+    // Trying to squeeze a 4h non-splittable Workshop with tight deadline 2027-03-01 12:30 PM (only 06:00-09:00 = 3h free before College!)
+    // MUST mark it honestly unschedulable instead of overlapping projected College 9-4!
+    const tightDlRes = await saveExtractedTasks(
+      sb,
+      'u-rec',
+      [
+        {
+          title: 'Impossible Tight March Task',
+          task_type: 'assignment',
+          start_time: '2027-03-01T08:00:00+05:30',
+          deadline: '2027-03-01T12:30:00+05:30',
+          duration_minutes: 240,
+          priority: 1,
+          flexibility: true,
+          splittable: false,
+        },
+      ],
+      TZ_IST
+    )
+    // Wait — if horizon search places on Dec 2026..Feb 2027 earlier, start_time wouldn't fail unless minStartMs is March 1;
+    // Let's test direct explicit minStartMs on March 1!
+    const marchBlocked = await saveExtractedTasks(
+      sb,
+      'u-rec',
+      [
+        {
+          title: 'Strict March 1 Morning Blocked',
+          task_type: 'assignment',
+          duration_minutes: 240,
+          deadline: '2027-03-01T12:30:00+05:30',
+          priority: 1,
+          flexibility: true,
+          splittable: false,
+        },
+      ],
+      {
+        ...TZ_IST,
+        now: new Date('2027-03-01T00:30:00Z'), // 06:00 AM IST on Mon March 1
+        localDateStr: '2027-03-01',
+      }
+    )
+    assert.equal(marchBlocked.saved.length, 0)
+    assert.equal(marchBlocked.unschedulable.length, 1)
+  } finally {
+    globalThis.fetch = origFetch
+    process.env.GEMINI_API_KEY = oldGem
+  }
 })

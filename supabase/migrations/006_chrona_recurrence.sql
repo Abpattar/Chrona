@@ -71,9 +71,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_schedule_items_series_occurrence
   ON public.schedule_items (series_id, occurrence_date)
   WHERE series_id IS NOT NULL AND occurrence_date IS NOT NULL AND status <> 'cancelled';
 
--- 3. EXTEND chrona_apply_schedule_mutations INSERTS/UPDATES TO PERSIST series_id / occurrence_date / is_exception
---    Replaces the 9-arg RPC cleanly keeping backward compatibility when series columns are omitted.
+-- 3. EXTEND chrona_apply_schedule_mutations FOR ATOMIC SERIES + OCCURRENCE + EXCEPTION + IDEMPOTENCY TRANSACTIONS
 DROP FUNCTION IF EXISTS public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB);
+DROP FUNCTION IF EXISTS public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB, JSONB);
 CREATE OR REPLACE FUNCTION public.chrona_apply_schedule_mutations(
   p_user_id UUID,
   p_inserts JSONB DEFAULT '[]'::jsonb,
@@ -83,7 +83,8 @@ CREATE OR REPLACE FUNCTION public.chrona_apply_schedule_mutations(
   p_idempotency_key TEXT DEFAULT NULL,
   p_idempotency_ttl_seconds INT DEFAULT 300,
   p_expected_fence_token BIGINT DEFAULT NULL,
-  p_idempotency_payload JSONB DEFAULT NULL
+  p_idempotency_payload JSONB DEFAULT NULL,
+  p_series_ops JSONB DEFAULT '[]'::jsonb
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -101,6 +102,15 @@ DECLARE
   v_eff_lock TEXT := COALESCE(p_lock_key, 'user:' || p_user_id::text);
   v_lock public.schedule_locks%ROWTYPE;
   v_existing_idem JSONB;
+  v_sr_op JSONB;
+  v_sr_kind TEXT;
+  v_sr_data JSONB;
+  v_sr_id UUID;
+  v_occ_key TEXT;
+  v_prev_exc JSONB;
+  v_new_exc JSONB;
+  v_sr_row public.recurrence_series%ROWTYPE;
+  v_sr_out JSONB := '[]'::jsonb;
   v_del_ids UUID[] := '{}'::uuid[];
   v_upd JSONB;
   v_upd_id UUID;
@@ -147,6 +157,115 @@ BEGIN
     END IF;
   END IF;
 
+  -- 0. Series operations executed FIRST inside transaction so FK references on inserted/updated occurrences are satisfied atomically
+  FOR v_sr_op IN SELECT * FROM jsonb_array_elements(COALESCE(p_series_ops, '[]'::jsonb))
+  LOOP
+    v_sr_kind := lower(COALESCE(v_sr_op->>'op', 'upsert'));
+    IF v_sr_kind = 'upsert' THEN
+      v_sr_data := COALESCE(v_sr_op->'series', v_sr_op);
+      v_sr_id := COALESCE(NULLIF(v_sr_data->>'id', '')::uuid, gen_random_uuid());
+      INSERT INTO public.recurrence_series (
+        id, user_id, title, task_type, priority, flexibility, movability, splittable,
+        preferred_period, depends_on, venue, duration_minutes, local_start_time,
+        frequency, interval_value, interval_unit, by_days, by_month_day,
+        start_date, end_date, max_occurrences, exceptions, vacation_ranges,
+        completion_count, missed_count, status, timezone, parent_series_id, updated_at
+      )
+      VALUES (
+        v_sr_id,
+        p_user_id,
+        COALESCE(v_sr_data->>'title', 'Recurring Commitment'),
+        COALESCE(v_sr_data->>'task_type', 'task'),
+        COALESCE((v_sr_data->>'priority')::int, 3),
+        COALESCE((v_sr_data->>'flexibility')::boolean, true),
+        COALESCE(v_sr_data->>'movability', 'fluid'),
+        CASE WHEN v_sr_data ? 'splittable' AND v_sr_data->>'splittable' IS NOT NULL THEN (v_sr_data->>'splittable')::boolean ELSE NULL END,
+        v_sr_data->>'preferred_period',
+        COALESCE(v_sr_data->'depends_on', '[]'::jsonb),
+        v_sr_data->>'venue',
+        COALESCE((v_sr_data->>'duration_minutes')::int, 60),
+        v_sr_data->>'local_start_time',
+        COALESCE(v_sr_data->>'frequency', 'daily'),
+        GREATEST(1, COALESCE((v_sr_data->>'interval_value')::int, 1)),
+        COALESCE(v_sr_data->>'interval_unit', 'day'),
+        COALESCE(ARRAY(SELECT jsonb_array_elements_text(COALESCE(v_sr_data->'by_days', '[]'::jsonb))::int), '{}'::int[]),
+        (v_sr_data->>'by_month_day')::int,
+        COALESCE(NULLIF(v_sr_data->>'start_date', '')::date, CURRENT_DATE),
+        NULLIF(v_sr_data->>'end_date', '')::date,
+        (v_sr_data->>'max_occurrences')::int,
+        COALESCE(v_sr_data->'exceptions', '{}'::jsonb),
+        COALESCE(v_sr_data->'vacation_ranges', '[]'::jsonb),
+        COALESCE((v_sr_data->>'completion_count')::int, 0),
+        COALESCE((v_sr_data->>'missed_count')::int, 0),
+        COALESCE(v_sr_data->>'status', 'active'),
+        COALESCE(v_sr_data->>'timezone', 'Asia/Kolkata'),
+        NULLIF(v_sr_data->>'parent_series_id', '')::uuid,
+        NOW()
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        title = EXCLUDED.title,
+        task_type = EXCLUDED.task_type,
+        priority = EXCLUDED.priority,
+        flexibility = EXCLUDED.flexibility,
+        movability = EXCLUDED.movability,
+        splittable = EXCLUDED.splittable,
+        preferred_period = EXCLUDED.preferred_period,
+        depends_on = EXCLUDED.depends_on,
+        venue = EXCLUDED.venue,
+        duration_minutes = EXCLUDED.duration_minutes,
+        local_start_time = EXCLUDED.local_start_time,
+        frequency = EXCLUDED.frequency,
+        interval_value = EXCLUDED.interval_value,
+        interval_unit = EXCLUDED.interval_unit,
+        by_days = EXCLUDED.by_days,
+        by_month_day = EXCLUDED.by_month_day,
+        start_date = EXCLUDED.start_date,
+        end_date = EXCLUDED.end_date,
+        max_occurrences = EXCLUDED.max_occurrences,
+        exceptions = EXCLUDED.exceptions,
+        vacation_ranges = EXCLUDED.vacation_ranges,
+        completion_count = EXCLUDED.completion_count,
+        missed_count = EXCLUDED.missed_count,
+        status = EXCLUDED.status,
+        timezone = EXCLUDED.timezone,
+        parent_series_id = EXCLUDED.parent_series_id,
+        updated_at = NOW()
+      WHERE public.recurrence_series.user_id = p_user_id
+      RETURNING * INTO v_sr_row;
+      IF FOUND THEN
+        v_sr_out := v_sr_out || jsonb_build_array(to_jsonb(v_sr_row));
+      END IF;
+
+    ELSIF v_sr_kind = 'exception' THEN
+      v_sr_id := NULLIF(v_sr_op->>'series_id', '')::uuid;
+      v_occ_key := NULLIF(v_sr_op->>'occurrence_date', '');
+      v_patch := COALESCE(v_sr_op->'patch', '{}'::jsonb);
+      IF v_sr_id IS NOT NULL AND v_occ_key IS NOT NULL THEN
+        SELECT * INTO v_sr_row FROM public.recurrence_series WHERE id = v_sr_id AND user_id = p_user_id FOR UPDATE;
+        IF FOUND THEN
+          v_prev_exc := COALESCE(v_sr_row.exceptions->v_occ_key, '{}'::jsonb);
+          v_new_exc := v_prev_exc || v_patch || jsonb_build_object('updated_at', NOW()::text);
+          UPDATE public.recurrence_series
+          SET
+            exceptions = jsonb_set(COALESCE(exceptions, '{}'::jsonb), ARRAY[v_occ_key], v_new_exc, true),
+            completion_count = completion_count + CASE WHEN (v_patch->>'type') = 'completed' AND COALESCE(v_prev_exc->>'type', '') <> 'completed' THEN 1 ELSE 0 END,
+            missed_count = missed_count + CASE WHEN (v_patch->>'type') = 'missed' AND COALESCE(v_prev_exc->>'type', '') <> 'missed' THEN 1 ELSE 0 END,
+            updated_at = NOW()
+          WHERE id = v_sr_id AND user_id = p_user_id
+          RETURNING * INTO v_sr_row;
+          v_sr_out := v_sr_out || jsonb_build_array(to_jsonb(v_sr_row));
+        END IF;
+      END IF;
+
+    ELSIF v_sr_kind = 'delete' THEN
+      v_sr_id := NULLIF(v_sr_op->>'series_id', '')::uuid;
+      IF v_sr_id IS NOT NULL THEN
+        DELETE FROM public.recurrence_series WHERE id = v_sr_id AND user_id = p_user_id;
+      END IF;
+    END IF;
+  END LOOP;
+
+  -- 1. Deletes
   IF p_deletes IS NOT NULL AND array_length(p_deletes, 1) > 0 THEN
     WITH deleted AS (
       DELETE FROM public.schedule_items
@@ -265,6 +384,7 @@ BEGIN
     'updated', v_upd_out,
     'deleted_ids', to_jsonb(v_del_ids),
     'deletedCount', COALESCE(array_length(v_del_ids, 1), 0),
+    'series_updated', v_sr_out,
     'transaction', 'postgres_rpc',
     'fence_token', p_expected_fence_token
   );
@@ -288,5 +408,5 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB, JSONB) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB, JSONB) TO authenticated, service_role;

@@ -36,14 +36,17 @@ import {
   executeScheduleOperations,
   saveExtractedTasks,
   fetchRecurrenceSeriesJS,
-  upsertRecurrenceSeriesJS,
-  recordSeriesOccurrenceExceptionJS,
   detectLongTermRecurrenceConflicts,
   buildScopedSeriesPlan,
   parseRecurrenceRuleFromNL,
   buildSeriesMaterializedInserts,
   expandSeriesOccurrences,
   newSeriesId,
+  projectSeriesIntoHorizon,
+  ensureRollingWindowMaterializedJS,
+  makeSeriesUpsertOp,
+  makeSeriesExceptionOp,
+  isoToLocalYmd,
 } from './_lib/chrona.js'
 
 export const config = {
@@ -94,6 +97,68 @@ function getSlugPath(req) {
 function otpDigest(userId, phone, code) {
   const secret = process.env.CHRONA_JWT_SECRET || process.env.SUPABASE_SERVICE_KEY || 'chrona-otp'
   return crypto.createHmac('sha256', secret).update(`${userId}:${phone}:${code}`).digest('hex')
+}
+
+function collectCronosCommitMutations({ changes = [], extraInserts = [], projected = [], baseUpdatesMap = new Map(), baseSeriesOps = [], userId }) {
+  const updatesMap = new Map(baseUpdatesMap)
+  const inserts = (extraInserts || []).map((ins) => toDbScheduleRow(ins, userId))
+  const seriesOps = [...baseSeriesOps]
+
+  for (const c of changes || []) {
+    if (!c?.task_id) continue
+    const tid = String(c.task_id)
+    const patch = toDbSchedulePatch({
+      ...(updatesMap.get(tid) || {}),
+      ...(c.is_split ? { title: c.title } : {}),
+      start_time: c.new_start,
+      end_time: c.new_end,
+      status: c.status || (c.unschedulable ? 'unschedulable' : 'rescheduled'),
+      duration_minutes: c.duration_minutes,
+      original_duration_minutes: c.original_duration_minutes,
+      remaining_duration_minutes: c.remaining_duration_minutes,
+      splittable: c.splittable,
+      depends_on: c.depends_on,
+      preferred_period: c.preferred_period,
+      split_group_id: c.split_group_id,
+      parent_task_id: c.parent_task_id,
+      ...(c.series_id ? { series_id: c.series_id, occurrence_date: c.occurrence_date, is_exception: true } : {}),
+      completion_note: c.reason,
+    })
+    if (tid.startsWith('rec:')) {
+      const virt = projected.find((p) => p.id === tid) || {}
+      inserts.push(
+        toDbScheduleRow(
+          {
+            ...virt,
+            ...patch,
+            title: c.title || virt.title,
+            task_type: virt.task_type || 'task',
+            priority: c.priority || virt.priority || 3,
+            flexibility: virt.flexibility !== false,
+            is_exception: true,
+          },
+          userId
+        )
+      )
+    } else {
+      updatesMap.set(tid, patch)
+    }
+    if (c.series_id && c.occurrence_date) {
+      seriesOps.push(
+        makeSeriesExceptionOp(c.series_id, c.occurrence_date, {
+          type: c.unschedulable ? 'skipped' : 'rescheduled',
+          start_time: c.new_start,
+          end_time: c.new_end,
+          reason: c.reason,
+        })
+      )
+    }
+  }
+  return {
+    inserts,
+    updates: [...updatesMap.entries()].map(([id, patch]) => ({ id, patch })),
+    seriesOps,
+  }
 }
 
 export default async function handler(req, res) {
@@ -594,8 +659,16 @@ export default async function handler(req, res) {
         return res.status(400).json({ detail: 'Valid start_time and end_time (end_time > start_time) required' })
       }
       const out = await withUserLockJS(supabase, userId, body.idempotency_key || null, async () => {
-        const meta = await getUserMeta(supabase, userId).catch(() => ({}))
-        const allItems = await fetchRawActiveScheduleItems(supabase, userId)
+        const [meta, rawAllItems, seriesListFix] = await Promise.all([
+          getUserMeta(supabase, userId).catch(() => ({})),
+          fetchRawActiveScheduleItems(supabase, userId),
+          fetchRecurrenceSeriesJS(supabase, userId).catch(() => []),
+        ])
+        let allItems = rawAllItems
+        if (seriesListFix.length > 0) {
+          const roll = await ensureRollingWindowMaterializedJS(supabase, userId, { rawItems: rawAllItems, seriesList: seriesListFix, userPrefs: meta, tzCtx, alreadyLocked: true }).catch(() => null)
+          if (roll?.synced && Array.isArray(roll.rawItems)) allItems = roll.rawItems.map(enrichScheduleItem)
+        }
         const fixedPayload = toDbScheduleRow(
           {
             title: body.title,
@@ -608,8 +681,18 @@ export default async function handler(req, res) {
           },
           userId
         )
+        const targetYmd = isoToLocalYmd(fixedPayload.start_time, tzCtx.offsetMinutes)
+        const projected = projectSeriesIntoHorizon({
+          existingItems: allItems,
+          seriesList: seriesListFix,
+          targetDates: targetYmd ? [targetYmd] : [],
+          startDateStr: targetYmd || tzCtx.localDateStr,
+          horizonDays: 14,
+          userPrefs: meta,
+          tzCtx,
+        })
         const preview = runCronosAdaptiveRepairJS({
-          allItems,
+          allItems: [...allItems, ...projected],
           disruptionItem: { ...fixedPayload, id: `pending-fixed-${Date.now()}` },
           userPrefs: {
             wake_time: meta.wake_time || '06:00',
@@ -623,43 +706,19 @@ export default async function handler(req, res) {
         if (preview.validation && preview.validation.flex_valid === false) {
           throw new Error(`Repair validation failed: ${(preview.validation.errors || []).join('; ')}`)
         }
+        const stagedMut = collectCronosCommitMutations({
+          changes: preview.changes,
+          extraInserts: [fixedPayload, ...(preview.inserts || [])],
+          projected,
+          userId,
+        })
         const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
-          inserts: [fixedPayload, ...(preview.inserts || [])],
-          updates: preview.changes
-            .filter((c) => c.task_id)
-            .map((c) => ({
-              id: c.task_id,
-              patch: toDbSchedulePatch({
-                ...(c.is_split ? { title: c.title } : {}),
-                start_time: c.new_start,
-                end_time: c.new_end,
-                status: c.status || (c.unschedulable ? 'unschedulable' : 'rescheduled'),
-                duration_minutes: c.duration_minutes,
-                original_duration_minutes: c.original_duration_minutes,
-                remaining_duration_minutes: c.remaining_duration_minutes,
-                splittable: c.splittable,
-                depends_on: c.depends_on,
-                preferred_period: c.preferred_period,
-                split_group_id: c.split_group_id,
-                parent_task_id: c.parent_task_id,
-                ...(c.series_id ? { series_id: c.series_id, occurrence_date: c.occurrence_date, is_exception: true } : {}),
-                completion_note: c.reason,
-              }),
-            })),
+          inserts: stagedMut.inserts,
+          updates: stagedMut.updates,
           deletes: [],
+          seriesOps: stagedMut.seriesOps,
           lockKey: `user:${userId}`,
         })
-        for (const c of preview.changes || []) {
-          if (c.series_id && c.occurrence_date) {
-            await recordSeriesOccurrenceExceptionJS(supabase, userId, c.series_id, c.occurrence_date, {
-              type: c.unschedulable ? 'skipped' : 'rescheduled',
-              start_time: c.new_start,
-              end_time: c.new_end,
-              reason: c.reason,
-            }).catch(() => {})
-          }
-        }
-        const seriesListFix = await fetchRecurrenceSeriesJS(supabase, userId).catch(() => [])
         const ltConflicts = detectLongTermRecurrenceConflicts({
           candidateItems: [fixedPayload],
           existingSeriesList: seriesListFix,
@@ -1104,8 +1163,16 @@ export default async function handler(req, res) {
       if (!taskId) return res.status(400).json({ error: 'task_id is required' })
       const isComplete = route === 'tasks/complete'
       const out = await withUserLockJS(supabase, userId, body.idempotency_key || null, async () => {
-        const meta = await getUserMeta(supabase, userId).catch(() => ({}))
-        const allItems = await fetchRawActiveScheduleItems(supabase, userId)
+        const [meta, rawAllItems, seriesListComp] = await Promise.all([
+          getUserMeta(supabase, userId).catch(() => ({})),
+          fetchRawActiveScheduleItems(supabase, userId),
+          fetchRecurrenceSeriesJS(supabase, userId).catch(() => []),
+        ])
+        let allItems = rawAllItems
+        if (seriesListComp.length > 0) {
+          const roll = await ensureRollingWindowMaterializedJS(supabase, userId, { rawItems: rawAllItems, seriesList: seriesListComp, userPrefs: meta, tzCtx, alreadyLocked: true }).catch(() => null)
+          if (roll?.synced && Array.isArray(roll.rawItems)) allItems = roll.rawItems.map(enrichScheduleItem)
+        }
         const existing = allItems.find((it) => it.id === taskId)
         if (!existing) return { errorStatus: 404, body: { error: 'Task not found' } }
 
@@ -1151,9 +1218,21 @@ export default async function handler(req, res) {
         }
 
         const stagedAll = allItems.map((it) => (it.id === taskId ? { ...it, ...patch } : it))
+        const targetDay = existing.start_time ? isoToLocalYmd(existing.start_time, tzCtx.offsetMinutes) : tzCtx.localDateStr
+        const projectedComp = triggerType
+          ? projectSeriesIntoHorizon({
+              existingItems: stagedAll,
+              seriesList: seriesListComp,
+              targetDates: targetDay ? [targetDay] : [],
+              startDateStr: targetDay || tzCtx.localDateStr,
+              horizonDays: 14,
+              userPrefs: meta,
+              tzCtx,
+            })
+          : []
         const recovery = triggerType
           ? runCronosAdaptiveRepairJS({
-              allItems: stagedAll,
+              allItems: [...stagedAll, ...projectedComp],
               disruptionItem: null,
               userPrefs: {
                 wake_time: meta.wake_time || '06:00',
@@ -1166,49 +1245,32 @@ export default async function handler(req, res) {
             })
           : null
 
-        const updates = [{ id: taskId, patch }]
-        const inserts = (recovery?.inserts || []).map((ins) => toDbScheduleRow(ins, userId))
-        for (const c of recovery?.changes || []) {
-          if (!c.task_id) continue
-          updates.push({
-            id: c.task_id,
-            patch: toDbSchedulePatch({
-              ...(c.is_split ? { title: c.title } : {}),
-              start_time: c.new_start,
-              end_time: c.new_end,
-              status: c.status || (c.unschedulable ? 'unschedulable' : 'rescheduled'),
-              duration_minutes: c.duration_minutes,
-              original_duration_minutes: c.original_duration_minutes,
-              remaining_duration_minutes: c.remaining_duration_minutes,
-              completion_note: c.reason,
-            }),
-          })
-        }
-
-        await applyScheduleMutationsAtomicJS(supabase, userId, {
-          inserts,
-          updates,
-          deletes: [],
-          lockKey: `user:${userId}`,
+        const baseSeriesOps =
+          existing.series_id && existing.occurrence_date
+            ? [
+                makeSeriesExceptionOp(existing.series_id, existing.occurrence_date, {
+                  type: isComplete ? 'completed' : 'skipped',
+                  actual_end: isComplete ? actualEndIso : null,
+                  reason: finalNote,
+                }),
+              ]
+            : []
+        const stagedMut = collectCronosCommitMutations({
+          changes: recovery?.changes,
+          extraInserts: recovery?.inserts,
+          projected: projectedComp,
+          baseUpdatesMap: new Map([[taskId, patch]]),
+          baseSeriesOps,
+          userId,
         })
 
-        if (existing.series_id && existing.occurrence_date) {
-          await recordSeriesOccurrenceExceptionJS(supabase, userId, existing.series_id, existing.occurrence_date, {
-            type: isComplete ? 'completed' : 'skipped',
-            actual_end: isComplete ? actualEndIso : null,
-            reason: finalNote,
-          }).catch(() => {})
-        }
-        for (const c of recovery?.changes || []) {
-          if (c.series_id && c.occurrence_date) {
-            await recordSeriesOccurrenceExceptionJS(supabase, userId, c.series_id, c.occurrence_date, {
-              type: c.unschedulable ? 'skipped' : 'rescheduled',
-              start_time: c.new_start,
-              end_time: c.new_end,
-              reason: c.reason,
-            }).catch(() => {})
-          }
-        }
+        await applyScheduleMutationsAtomicJS(supabase, userId, {
+          inserts: stagedMut.inserts,
+          updates: stagedMut.updates,
+          deletes: [],
+          seriesOps: stagedMut.seriesOps,
+          lockKey: `user:${userId}`,
+        })
 
         if (isComplete && wasRescheduled && !prevIds.includes(taskId)) {
           await updateUserMeta(supabase, userId, { rescheduled_task_ids: [taskId, ...prevIds].slice(0, 100) }).catch(() => {})
@@ -1233,13 +1295,20 @@ export default async function handler(req, res) {
       if (!itemId) return res.status(400).json({ error: 'Item id is required' })
       if (req.method === 'DELETE') {
         const out = await withUserLockJS(supabase, userId, null, async () => {
-          const meta = await getUserMeta(supabase, userId).catch(() => ({}))
-          const allItems = await fetchRawActiveScheduleItems(supabase, userId)
+          const [meta, allItems, seriesListDel] = await Promise.all([
+            getUserMeta(supabase, userId).catch(() => ({})),
+            fetchRawActiveScheduleItems(supabase, userId),
+            fetchRecurrenceSeriesJS(supabase, userId).catch(() => []),
+          ])
           const existing = allItems.find((it) => it.id === itemId)
           const remaining = allItems.filter((it) => it.id !== itemId)
+          const targetDay = existing?.start_time ? isoToLocalYmd(existing.start_time, tzCtx.offsetMinutes) : tzCtx.localDateStr
+          const projectedDel = existing
+            ? projectSeriesIntoHorizon({ existingItems: remaining, seriesList: seriesListDel, targetDates: targetDay ? [targetDay] : [], startDateStr: targetDay || tzCtx.localDateStr, horizonDays: 14, userPrefs: meta, tzCtx })
+            : []
           const recovery = existing
             ? runCronosAdaptiveRepairJS({
-                allItems: remaining,
+                allItems: [...remaining, ...projectedDel],
                 disruptionItem: null,
                 userPrefs: {
                   wake_time: meta.wake_time || '06:00',
@@ -1255,34 +1324,25 @@ export default async function handler(req, res) {
               })
             : null
 
-          const updates = (recovery?.changes || [])
-            .filter((c) => c.task_id)
-            .map((c) => ({
-              id: c.task_id,
-              patch: toDbSchedulePatch({
-                start_time: c.new_start,
-                end_time: c.new_end,
-                status: c.status || 'rescheduled',
-                duration_minutes: c.duration_minutes,
-                original_duration_minutes: c.original_duration_minutes,
-                remaining_duration_minutes: c.remaining_duration_minutes,
-                completion_note: c.reason,
-              }),
-            }))
-          const inserts = (recovery?.inserts || []).map((ins) => toDbScheduleRow(ins, userId))
+          const baseSeriesOps =
+            existing?.series_id && existing?.occurrence_date
+              ? [makeSeriesExceptionOp(existing.series_id, existing.occurrence_date, { type: 'skipped', reason: 'Cancelled occurrence' })]
+              : []
+          const stagedMut = collectCronosCommitMutations({
+            changes: recovery?.changes,
+            extraInserts: recovery?.inserts,
+            projected: projectedDel,
+            baseSeriesOps,
+            userId,
+          })
 
           await applyScheduleMutationsAtomicJS(supabase, userId, {
-            inserts,
-            updates,
+            inserts: stagedMut.inserts,
+            updates: stagedMut.updates,
             deletes: [itemId],
+            seriesOps: stagedMut.seriesOps,
             lockKey: `user:${userId}`,
           })
-          if (existing?.series_id && existing?.occurrence_date) {
-            await recordSeriesOccurrenceExceptionJS(supabase, userId, existing.series_id, existing.occurrence_date, {
-              type: 'skipped',
-              reason: 'Cancelled occurrence',
-            }).catch(() => {})
-          }
           return {
             success: true,
             id: itemId,
@@ -1295,8 +1355,12 @@ export default async function handler(req, res) {
 
       const body = await readJsonBody(req)
       const out = await withUserLockJS(supabase, userId, body.idempotency_key || null, async () => {
-        const meta = await getUserMeta(supabase, userId).catch(() => ({}))
-        const allItems = await fetchRawActiveScheduleItems(supabase, userId)
+        const [meta, rawAllItems, seriesListPatch] = await Promise.all([
+          getUserMeta(supabase, userId).catch(() => ({})),
+          fetchRawActiveScheduleItems(supabase, userId),
+          fetchRecurrenceSeriesJS(supabase, userId).catch(() => []),
+        ])
+        const allItems = rawAllItems
         const target = allItems.find((it) => it.id === itemId)
         if (!target) return { errorStatus: 404, body: { error: 'Schedule item not found' } }
 
@@ -1327,6 +1391,7 @@ export default async function handler(req, res) {
           splittable: body.splittable,
           depends_on: body.depends_on,
           preferred_period: body.preferred_period,
+          ...(target.series_id ? { is_exception: true } : {}),
           completion_note: body.completion_note,
         })
 
@@ -1343,9 +1408,19 @@ export default async function handler(req, res) {
             ? 'new_commitment'
             : 'manual_reschedule'
 
+        const targetDay = stagedTarget.start_time ? isoToLocalYmd(stagedTarget.start_time, tzCtx.offsetMinutes) : tzCtx.localDateStr
+        const projectedPatch = projectSeriesIntoHorizon({
+          existingItems: stagedAll,
+          seriesList: seriesListPatch,
+          targetDates: targetDay ? [targetDay] : [],
+          startDateStr: targetDay || tzCtx.localDateStr,
+          horizonDays: 14,
+          userPrefs: meta,
+          tzCtx,
+        })
         const repair = runCronosAdaptiveRepairJS({
-          allItems: stagedAll,
-          disruptionItem: isFixedCommitmentJS(stagedTarget) || delayMin > 0 ? stagedTarget : hasAnyOverlapJS(stagedAll),
+          allItems: [...stagedAll, ...projectedPatch],
+          disruptionItem: isFixedCommitmentJS(stagedTarget) || delayMin > 0 ? stagedTarget : hasAnyOverlapJS([...stagedAll, ...projectedPatch]),
           userPrefs: {
             wake_time: meta.wake_time || '06:00',
             sleep_time: meta.sleep_time || '23:00',
@@ -1366,58 +1441,34 @@ export default async function handler(req, res) {
           }
         }
 
-        const updatesMap = new Map([[itemId, allowed]])
-        for (const c of repair.changes || []) {
-          if (!c.task_id) continue
-          const prev = updatesMap.get(c.task_id) || {}
-          updatesMap.set(
-            c.task_id,
-            toDbSchedulePatch({
-              ...prev,
-              ...(c.is_split ? { title: c.title } : {}),
-              start_time: c.new_start,
-              end_time: c.new_end,
-              status: c.status || (c.unschedulable ? 'unschedulable' : 'rescheduled'),
-              duration_minutes: c.duration_minutes,
-              original_duration_minutes: c.original_duration_minutes,
-              remaining_duration_minutes: c.remaining_duration_minutes,
-              splittable: c.splittable,
-              depends_on: c.depends_on,
-              preferred_period: c.preferred_period,
-              split_group_id: c.split_group_id,
-              parent_task_id: c.parent_task_id,
-              ...(c.series_id ? { series_id: c.series_id, occurrence_date: c.occurrence_date, is_exception: true } : {}),
-              completion_note: c.reason,
-            })
-          )
-        }
-
-        const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
-          inserts: (repair.inserts || []).map((ins) => toDbScheduleRow(ins, userId)),
-          updates: [...updatesMap.entries()].map(([id, patch]) => ({ id, patch })),
-          deletes: [],
-          lockKey: `user:${userId}`,
+        const baseSeriesOps =
+          target.series_id && target.occurrence_date
+            ? [
+                makeSeriesExceptionOp(target.series_id, target.occurrence_date, {
+                  type: body.status === 'missed' ? 'missed' : body.status === 'completed' ? 'completed' : 'rescheduled',
+                  start_time: nextStart,
+                  end_time: nextEnd,
+                  duration_minutes: durMin,
+                  reason: body.completion_note || 'Manual occurrence update',
+                }),
+              ]
+            : []
+        const stagedMut = collectCronosCommitMutations({
+          changes: repair.changes,
+          extraInserts: repair.inserts,
+          projected: projectedPatch,
+          baseUpdatesMap: new Map([[itemId, allowed]]),
+          baseSeriesOps,
+          userId,
         })
 
-        if (target.series_id && target.occurrence_date) {
-          await recordSeriesOccurrenceExceptionJS(supabase, userId, target.series_id, target.occurrence_date, {
-            type: body.status === 'missed' ? 'missed' : body.status === 'completed' ? 'completed' : 'rescheduled',
-            start_time: nextStart,
-            end_time: nextEnd,
-            duration_minutes: durMin,
-            reason: body.completion_note || 'Manual occurrence update',
-          }).catch(() => {})
-        }
-        for (const c of repair.changes || []) {
-          if (c.series_id && c.occurrence_date) {
-            await recordSeriesOccurrenceExceptionJS(supabase, userId, c.series_id, c.occurrence_date, {
-              type: c.unschedulable ? 'skipped' : 'rescheduled',
-              start_time: c.new_start,
-              end_time: c.new_end,
-              reason: c.reason,
-            }).catch(() => {})
-          }
-        }
+        const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+          inserts: stagedMut.inserts,
+          updates: stagedMut.updates,
+          deletes: [],
+          seriesOps: stagedMut.seriesOps,
+          lockKey: `user:${userId}`,
+        })
 
         const updatedRow = mut.updated.find((r) => r.id === itemId) || stagedTarget
         return {
@@ -1467,21 +1518,27 @@ export default async function handler(req, res) {
               userPrefs: meta,
               userId,
             })
-            for (const sr of plan.seriesUpserts) await upsertRecurrenceSeriesJS(supabase, userId, sr)
-            if (plan.dbDeletes.length > 0 || plan.dbUpdates.length > 0 || plan.dbInserts.length > 0) {
-              await applyScheduleMutationsAtomicJS(supabase, userId, { deletes: plan.dbDeletes, updates: plan.dbUpdates, inserts: plan.dbInserts, lockKey: `user:${userId}` })
-            }
-            return { success: true, scope: 'vacation', series_updated: plan.seriesUpserts, notes: plan.notes }
+            const seriesOps = plan.seriesUpserts.map((sr) => makeSeriesUpsertOp(sr))
+            const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+              deletes: plan.dbDeletes,
+              updates: plan.dbUpdates,
+              inserts: plan.dbInserts,
+              seriesOps,
+              lockKey: `user:${userId}`,
+            })
+            return { success: true, scope: 'vacation', series_updated: mut.series_updated?.length ? mut.series_updated : plan.seriesUpserts, notes: plan.notes }
           }
           const parsedRule = parseRecurrenceRuleFromNL(body.recurrence_text || body.title || '', body, tzCtx)
           if (!parsedRule) return { errorStatus: 400, detail: 'Valid recurrence pattern is required' }
           const seriesObj = { ...parsedRule, id: newSeriesId() }
           const mat = buildSeriesMaterializedInserts(seriesObj, existingItems, meta, tzCtx, { windowDays: body.materialize_days || 14, userId })
           const conflicts = detectLongTermRecurrenceConflicts({ candidateSeries: [seriesObj], existingSeriesList: existingSeries, tzCtx })
-          const savedSeries = await upsertRecurrenceSeriesJS(supabase, userId, seriesObj)
-          const mut = mat.inserts.length > 0
-            ? await applyScheduleMutationsAtomicJS(supabase, userId, { inserts: mat.inserts, lockKey: `user:${userId}` })
-            : { inserted: [] }
+          const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+            inserts: mat.inserts,
+            seriesOps: [makeSeriesUpsertOp(seriesObj)],
+            lockKey: `user:${userId}`,
+          })
+          const savedSeries = mut.series_updated?.[0] || seriesObj
           return { success: true, series: savedSeries, materialized_count: mut.inserted.length, materialized: mut.inserted, conflicts }
         })
         return res.status(out.errorStatus || 200).json(out)
@@ -1505,12 +1562,15 @@ export default async function handler(req, res) {
             userPrefs: meta,
             userId,
           })
-          const updatedSeries = []
-          for (const sr of plan.seriesUpserts) updatedSeries.push(await upsertRecurrenceSeriesJS(supabase, userId, sr))
-          if (plan.dbInserts.length > 0 || plan.dbUpdates.length > 0 || plan.dbDeletes.length > 0) {
-            await applyScheduleMutationsAtomicJS(supabase, userId, { inserts: plan.dbInserts, updates: plan.dbUpdates, deletes: plan.dbDeletes, lockKey: `user:${userId}` })
-          }
-          return { success: true, scope, series_updated: updatedSeries, notes: plan.notes }
+          const seriesOps = plan.seriesUpserts.map((sr) => makeSeriesUpsertOp(sr))
+          const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+            inserts: plan.dbInserts,
+            updates: plan.dbUpdates,
+            deletes: plan.dbDeletes,
+            seriesOps,
+            lockKey: `user:${userId}`,
+          })
+          return { success: true, scope, series_updated: mut.series_updated?.length ? mut.series_updated : plan.seriesUpserts, notes: plan.notes }
         })
         return res.status(out.errorStatus || 200).json(out)
       }

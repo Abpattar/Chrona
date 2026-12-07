@@ -230,6 +230,12 @@ export function detectFixedConflictsJS(fixedItems = []) {
   return conflicts
 }
 
+function fixedAnchorKey(f) {
+  if (f?.id) return String(f.id)
+  if (f?.series_id && f?.occurrence_date) return `${f.series_id}:${f.occurrence_date}`
+  return `${f?.title || 'Fixed commitment'}:${f?.start_time ?? f?.start ?? ''}`
+}
+
 export function validatePlanJS(
   plan = [],
   fixedItems = [],
@@ -274,7 +280,7 @@ export function validatePlanJS(
     const start = parseIsoMs(f.start ?? f.start_time)
     const end = parseIsoMs(f.end ?? f.end_time)
     if (!Number.isNaN(start) && !Number.isNaN(end) && end > start) {
-      parsedFixed.push({ raw: f, id: f.id || f.title, title: f.title || 'Fixed commitment', start, end })
+      parsedFixed.push({ raw: f, id: fixedAnchorKey(f), title: f.title || 'Fixed commitment', start, end })
     }
   }
 
@@ -593,7 +599,7 @@ export function scheduleBatchEDFJS({
     const s = parseIsoMs(f.start_time)
     const e = parseIsoMs(f.end_time)
     if (!Number.isNaN(s) && !Number.isNaN(e)) {
-      originalFixedMap[String(f.id || f.title)] = { start: s, end: e }
+      originalFixedMap[fixedAnchorKey(f)] = { start: s, end: e }
     }
   }
 
@@ -1279,6 +1285,7 @@ export function runCronosAdaptiveRepairJS({
         series_id: task.series_id || null,
         occurrence_date: task.occurrence_date || null,
         is_exception: Boolean(task.series_id || task.is_exception),
+        virtual: Boolean(task.virtual),
         old_display: oldDisp,
         new_display: `${newDisp}${dayTag}`,
         priority: prio,
@@ -1322,6 +1329,10 @@ export function runCronosAdaptiveRepairJS({
         preferred_period: task.preferred_period || null,
         split_group_id: groupId,
         parent_task_id: groupId,
+        series_id: task.series_id || null,
+        occurrence_date: task.occurrence_date || null,
+        is_exception: Boolean(task.series_id || task.is_exception),
+        virtual: Boolean(task.virtual),
         old_display: oldDisp,
         new_display: splitBlocks.map((b) => `${fmtTime(b.start)}–${fmtTime(b.end)}`).join(' + '),
         priority: prio,
@@ -1396,6 +1407,7 @@ export function runCronosAdaptiveRepairJS({
         series_id: task.series_id || null,
         occurrence_date: task.occurrence_date || null,
         is_exception: Boolean(task.series_id || task.is_exception),
+        virtual: Boolean(task.virtual),
         old_display: oldDisp,
         new_display: 'Unschedulable (recoverable)',
         priority: prio,
@@ -1492,6 +1504,10 @@ export function runCronosAdaptiveRepairJS({
       old_display: oldD,
       new_display: newD,
       priority: Number(ml.orig.priority || 3),
+      series_id: ml.orig.series_id || null,
+      occurrence_date: ml.orig.occurrence_date || null,
+      is_exception: Boolean(ml.orig.series_id || ml.orig.is_exception),
+      virtual: Boolean(ml.orig.virtual),
       reason: `Shifted lower-priority '${ml.orig.title}' from ${oldD} to ${newD} to accommodate urgent commitment.`,
     })
   }
@@ -1499,14 +1515,14 @@ export function runCronosAdaptiveRepairJS({
   // Validate complete resulting flexible schedule against all preserved fixed commitments + windows!
   const originalFixedMap = {}
   for (const p of allPreserved) {
-    originalFixedMap[String(p.id || p.title)] = { start: parseIsoMs(p.start_time), end: parseIsoMs(p.end_time) }
+    originalFixedMap[fixedAnchorKey(p)] = { start: parseIsoMs(p.start_time), end: parseIsoMs(p.end_time) }
   }
   const resultingFlexPlan = occupiedRunning
     .filter((it) => !isFixedCommitmentJS(it) && !(target?.id && it.id === target.id))
     .map((it) => ({
       ...it,
-      task_id: it.id || it.title,
-      split_group_id: it.split_group_id || it.id || it.title,
+      task_id: it.id || (it.series_id && it.occurrence_date ? `${it.series_id}:${it.occurrence_date}` : it.title),
+      split_group_id: it.split_group_id || it.id || (it.series_id && it.occurrence_date ? `${it.series_id}:${it.occurrence_date}` : it.title),
     }))
 
   // Include working windows for any extra days containing pre-existing untouched flexible items so multi-day schedules validate accurately
@@ -2150,12 +2166,124 @@ async function applyPreMigrationWithMetadata(supabase, userId, cleanInserts, cle
   }
 }
 
+async function applySeriesOpsBridgeJS(supabase, userId, seriesOps = []) {
+  if (!supabase || !Array.isArray(seriesOps) || seriesOps.length === 0) return []
+  const out = []
+  let useMetaOnly = false
+
+  let cachedMeta = null
+  const loadMeta = async () => {
+    if (!cachedMeta) {
+      const { data } = await supabase.auth.admin.getUserById(userId)
+      cachedMeta = { ...(data?.user?.user_metadata || {}) }
+    }
+    return cachedMeta
+  }
+
+  for (const op of seriesOps) {
+    if (!op) continue
+    const kind = String(op.op || 'upsert').toLowerCase()
+    if (!useMetaOnly) {
+      try {
+        if (kind === 'upsert') {
+          const s = op.series || op
+          const row = { ...s, user_id: userId, updated_at: new Date().toISOString() }
+          const { data, error } = await supabase.from('recurrence_series').upsert(row, { onConflict: 'id' }).select().single()
+          if (!error && data) { out.push(data); continue }
+          if (error && (error.code === 'PGRST205' || /recurrence_series.*not exist|schema cache/i.test(error.message))) {
+            useMetaOnly = true
+          } else if (error) {
+            throw new Error(`recurrence_series upsert failed: ${error.message}`)
+          }
+        } else if (kind === 'exception') {
+          const { data: existing, error: selErr } = await supabase
+            .from('recurrence_series')
+            .select('*')
+            .eq('id', op.series_id)
+            .eq('user_id', userId)
+            .maybeSingle()
+          if (selErr && (selErr.code === 'PGRST205' || /recurrence_series.*not exist|schema cache/i.test(selErr.message))) {
+            useMetaOnly = true
+          } else if (existing) {
+            const exMap = { ...(existing.exceptions || {}) }
+            const prev = exMap[op.occurrence_date] || {}
+            exMap[op.occurrence_date] = { ...prev, ...(op.patch || {}), updated_at: new Date().toISOString() }
+            const incC = op.patch?.type === 'completed' && prev.type !== 'completed' ? 1 : 0
+            const incM = op.patch?.type === 'missed' && prev.type !== 'missed' ? 1 : 0
+            const { data: updData } = await supabase
+              .from('recurrence_series')
+              .update({
+                exceptions: exMap,
+                completion_count: Number(existing.completion_count || 0) + incC,
+                missed_count: Number(existing.missed_count || 0) + incM,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', op.series_id)
+              .eq('user_id', userId)
+              .select()
+              .single()
+            if (updData) out.push(updData)
+            continue
+          }
+        } else if (kind === 'delete') {
+          const { error: delErr } = await supabase.from('recurrence_series').delete().eq('id', op.series_id).eq('user_id', userId)
+          if (delErr && (delErr.code === 'PGRST205' || /recurrence_series.*not exist|schema cache/i.test(delErr.message))) {
+            useMetaOnly = true
+          } else {
+            continue
+          }
+        }
+      } catch (e) {
+        if (e.message && /recurrence_series.*not exist|schema cache/i.test(e.message)) useMetaOnly = true
+        else throw e
+      }
+    }
+
+    // Metadata bridge (when 006 recurrence_series table is not deployed yet)
+    const meta = await loadMeta()
+    const list = Array.isArray(meta.recurrence_series) ? [...meta.recurrence_series] : []
+    if (kind === 'upsert') {
+      const s = op.series || op
+      const idx = list.findIndex((x) => x.id === s.id)
+      const saved = { ...s, user_id: userId, updated_at: new Date().toISOString() }
+      if (idx >= 0) list[idx] = { ...list[idx], ...saved }
+      else list.push({ ...saved, created_at: new Date().toISOString() })
+      out.push(saved)
+    } else if (kind === 'exception') {
+      const idx = list.findIndex((x) => x.id === op.series_id)
+      if (idx >= 0) {
+        const cur = list[idx]
+        const exMap = { ...(cur.exceptions || {}) }
+        const prev = exMap[op.occurrence_date] || {}
+        exMap[op.occurrence_date] = { ...prev, ...(op.patch || {}), updated_at: new Date().toISOString() }
+        const incC = op.patch?.type === 'completed' && prev.type !== 'completed' ? 1 : 0
+        const incM = op.patch?.type === 'missed' && prev.type !== 'missed' ? 1 : 0
+        list[idx] = {
+          ...cur,
+          exceptions: exMap,
+          completion_count: Number(cur.completion_count || 0) + incC,
+          missed_count: Number(cur.missed_count || 0) + incM,
+          updated_at: new Date().toISOString(),
+        }
+        out.push(list[idx])
+      }
+    } else if (kind === 'delete') {
+      meta.recurrence_series = list.filter((x) => x.id !== op.series_id)
+      continue
+    }
+    meta.recurrence_series = list.slice(0, 60)
+  }
+
+  if (cachedMeta) {
+    await supabase.auth.admin.updateUserById(userId, { user_metadata: cachedMeta }).catch(() => {})
+  }
+  return out
+}
+
 /**
  * Genuine ACID PostgreSQL transaction via Supabase RPC `chrona_apply_schedule_mutations`.
- * Executes all deletes, updates, and inserts inside a single database transaction with
- * transaction-scoped advisory locking; if SQL migration 005 RPC is not yet deployed in Supabase
- * (`PGRST202`), executes pre-migration compensating mode preserving metadata cleanly and reports
- * `transaction: 'compensating_rollback_pre_migration'`.
+ * Executes all series_ops, deletes, updates, inserts, fencing, and idempotency inside ONE
+ * PostgreSQL transaction; falls back cleanly to v5.0 9-arg RPC + bridge if SQL 006 isn't deployed yet.
  */
 export async function applyScheduleMutationsAtomicJS(
   supabase,
@@ -2164,6 +2292,7 @@ export async function applyScheduleMutationsAtomicJS(
     inserts = [],
     updates = [],
     deletes = [],
+    seriesOps = [],
     lockKey = null,
     idempotencyKey = null,
     expectedFenceToken = null,
@@ -2175,6 +2304,7 @@ export async function applyScheduleMutationsAtomicJS(
     .filter((u) => u && u.id)
     .map((u) => ({ id: u.id, patch: toDbSchedulePatch(u.patch) }))
   const cleanDeletes = [...new Set((deletes || []).filter(Boolean))]
+  const cleanSeriesOps = Array.isArray(seriesOps) ? seriesOps.filter(Boolean) : []
 
   const activeLock = getActiveLockContext()
   if (activeLock && typeof activeLock.assertFenceActive === 'function') {
@@ -2189,6 +2319,7 @@ export async function applyScheduleMutationsAtomicJS(
       inserted: cleanInserts.map((r, i) => ({ id: `local-${Date.now()}-${i}`, ...r })),
       updated: cleanUpdates.map((u) => ({ id: u.id, ...u.patch })),
       deletedCount: cleanDeletes.length,
+      series_updated: cleanSeriesOps.map((o) => o.series || o),
       transaction: 'in_memory_no_db',
       fence_token: effFence,
     }
@@ -2198,27 +2329,73 @@ export async function applyScheduleMutationsAtomicJS(
     throw new Error('Supabase client must support .rpc() for atomic PostgreSQL schedule transactions.')
   }
 
-  const { data, error } = await supabase.rpc('chrona_apply_schedule_mutations', {
-    p_user_id: userId,
-    p_inserts: cleanInserts,
-    p_updates: cleanUpdates,
-    p_deletes: cleanDeletes,
-    p_lock_key: lockKey || `user:${userId}`,
-    p_idempotency_key: effIdem,
-    p_expected_fence_token: effFence,
-    p_idempotency_payload: idempotencyPayload || null,
-  })
+  let data = null
+  let error = null
+  let seriesHandledInRpc = false
+
+  if (cleanSeriesOps.length > 0) {
+    const res10 = await supabase.rpc('chrona_apply_schedule_mutations', {
+      p_user_id: userId,
+      p_inserts: cleanInserts,
+      p_updates: cleanUpdates,
+      p_deletes: cleanDeletes,
+      p_lock_key: lockKey || `user:${userId}`,
+      p_idempotency_key: effIdem,
+      p_expected_fence_token: effFence,
+      p_idempotency_payload: idempotencyPayload || null,
+      p_series_ops: cleanSeriesOps,
+    })
+    data = res10.data
+    error = res10.error
+    if (!error) {
+      seriesHandledInRpc = true
+    } else if (isMissingRpcError(error)) {
+      // Fallback cleanly to v5.0 9-arg Postgres ACID RPC when 006 10-arg RPC isn't deployed yet
+      const res9 = await supabase.rpc('chrona_apply_schedule_mutations', {
+        p_user_id: userId,
+        p_inserts: cleanInserts,
+        p_updates: cleanUpdates,
+        p_deletes: cleanDeletes,
+        p_lock_key: lockKey || `user:${userId}`,
+        p_idempotency_key: effIdem,
+        p_expected_fence_token: effFence,
+        p_idempotency_payload: idempotencyPayload || null,
+      })
+      data = res9.data
+      error = res9.error
+    }
+  } else {
+    const resBase = await supabase.rpc('chrona_apply_schedule_mutations', {
+      p_user_id: userId,
+      p_inserts: cleanInserts,
+      p_updates: cleanUpdates,
+      p_deletes: cleanDeletes,
+      p_lock_key: lockKey || `user:${userId}`,
+      p_idempotency_key: effIdem,
+      p_expected_fence_token: effFence,
+      p_idempotency_payload: idempotencyPayload || null,
+    })
+    data = resBase.data
+    error = resBase.error
+  }
 
   if (error) {
     if (isMissingRpcError(error)) {
       if (activeLock && typeof activeLock.assertFenceActive === 'function') {
         await activeLock.assertFenceActive()
       }
-      return applyPreMigrationWithMetadata(supabase, userId, cleanInserts, cleanUpdates, cleanDeletes)
+      const preRes = await applyPreMigrationWithMetadata(supabase, userId, cleanInserts, cleanUpdates, cleanDeletes)
+      const bridgedSeries = cleanSeriesOps.length > 0 ? await applySeriesOpsBridgeJS(supabase, userId, cleanSeriesOps) : []
+      return { ...preRes, series_updated: bridgedSeries }
     }
     throw new Error(
       `PostgreSQL atomic transaction RPC 'chrona_apply_schedule_mutations' failed: ${error.message}`
     )
+  }
+
+  let seriesUpdated = Array.isArray(data?.series_updated) ? data.series_updated : []
+  if (cleanSeriesOps.length > 0 && !seriesHandledInRpc && !data?.idempotent_replay) {
+    seriesUpdated = await applySeriesOpsBridgeJS(supabase, userId, cleanSeriesOps)
   }
 
   const insertedRows = Array.isArray(data?.inserted) ? data.inserted : []
@@ -2270,6 +2447,7 @@ export async function applyScheduleMutationsAtomicJS(
     updated: updatedRows,
     deleted_ids: Array.isArray(data?.deleted_ids) ? data.deleted_ids : cleanDeletes,
     deletedCount: Number(data?.deletedCount ?? cleanDeletes.length),
+    series_updated: seriesUpdated,
     transaction: data?.transaction || 'postgres_rpc',
     idempotent_replay: Boolean(data?.idempotent_replay),
     fence_token: data?.fence_token ?? effFence,

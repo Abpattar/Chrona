@@ -4,6 +4,8 @@ import {
   parseIsoMs,
   findBestWindowForDuration,
   buildWorkingWindowsJS,
+  withUserLockJS,
+  applyScheduleMutationsAtomicJS,
 } from './scheduler.js'
 
 const DAY_MS = 86400000
@@ -219,6 +221,10 @@ export function parseRecurrenceRuleFromNL(rawText = '', taskObj = {}, tzCtx = { 
 
   const recObj = taskObj?.recurrence_rule && typeof taskObj.recurrence_rule === 'object' ? { ...taskObj.recurrence_rule } : {}
   const freqRaw = String(recObj.frequency || taskObj?.recurrence || '').trim().toLowerCase()
+  // Respect explicit non-recurring designation so one-off tasks in mixed commands stay single-instance
+  if (['none', 'once', 'false'].includes(freqRaw) && !recObj.frequency && !taskObj?.recurrence_text) {
+    return null
+  }
   const combinedText = `${rawText || ''} ${taskObj?.recurrence_text || ''} ${taskObj?.title || ''}`.trim()
   const low = combinedText.toLowerCase()
 
@@ -961,6 +967,198 @@ export function detectLongTermRecurrenceConflicts({
 
 export function newSeriesId() {
   return crypto.randomUUID()
+}
+
+export function makeSeriesUpsertOp(series) {
+  return { op: 'upsert', series }
+}
+
+export function makeSeriesExceptionOp(seriesId, occurrenceDate, patch) {
+  return { op: 'exception', series_id: seriesId, occurrence_date: occurrenceDate, patch }
+}
+
+export function makeSeriesDeleteOp(seriesId) {
+  return { op: 'delete', series_id: seriesId }
+}
+
+/**
+ * Projects active recurring series occurrences onto any planning/recovery horizon AND explicit
+ * far-future dates (>14 days out) so future projected commitments participate in actual EDF slot
+ * allocation and Cronos recovery, not merely calendar rendering or conflict warnings.
+ */
+export function projectSeriesIntoHorizon({
+  existingItems = [],
+  seriesList = [],
+  targetDates = [],
+  startDateStr = null,
+  horizonDays = 14,
+  userPrefs = {},
+  tzCtx = { localDateStr: '2026-12-07', offsetStr: '+05:30', offsetMinutes: 330 },
+}) {
+  if (!Array.isArray(seriesList) || seriesList.length === 0) return []
+  const offsetMin = tzCtx?.offsetMinutes ?? 330
+  const baseStart = startDateStr || tzCtx?.localDateStr || isoToLocalYmd(new Date().toISOString(), offsetMin)
+  const baseEnd = addDaysYmd(baseStart, Math.max(1, horizonDays) - 1)
+
+  const datesToCheck = new Set()
+  for (let i = 0; i < Math.max(1, horizonDays); i++) {
+    datesToCheck.add(addDaysYmd(baseStart, i))
+  }
+  for (const d of targetDates || []) {
+    const clean = String(d || '').slice(0, 10)
+    if (clean && clean >= baseStart) datesToCheck.add(clean)
+  }
+  // If any targetDate sits slightly beyond baseEnd (e.g. a deadline 45 days out), also include the week window
+  // leading up to targetDate (capped cleanly) so multi-day EDF search around that date sees recurring anchors
+  const sortedDates = [...datesToCheck].sort()
+  const expandedDateSet = new Set(sortedDates)
+  for (const td of sortedDates) {
+    if (td > baseEnd) {
+      for (let k = -3; k <= 3; k++) {
+        const adj = addDaysYmd(td, k)
+        if (adj >= baseStart) expandedDateSet.add(adj)
+      }
+    }
+  }
+
+  const materializedKeys = new Set()
+  for (const it of existingItems || []) {
+    if (!it || it.status === 'cancelled') continue
+    if (it.series_id && it.occurrence_date) {
+      materializedKeys.add(`${it.series_id}:${it.occurrence_date}`)
+    } else if (it.series_id && it.start_time) {
+      const ld = isoToLocalYmd(it.start_time, offsetMin)
+      if (ld) materializedKeys.add(`${it.series_id}:${ld}`)
+    }
+  }
+
+  const sortedAllDates = [...expandedDateSet].sort()
+  const projected = []
+  const occupied = [...(existingItems || []).filter((it) => it && it.status !== 'cancelled')]
+
+  // Process by date so same-day projected occurrences respect each other cleanly
+  for (const ymd of sortedAllDates) {
+    let dayWindows = null
+    for (const s of seriesList) {
+      if (!s || s.status !== 'active') continue
+      if (materializedKeys.has(`${s.id}:${ymd}`)) continue
+      const occs = expandSeriesOccurrences(s, ymd, ymd, tzCtx)
+      for (const occ of occs) {
+        if (occ.skipped_by_vacation || occ.skipped_by_exception || occ.status === 'cancelled' || occ.status === 'completed' || occ.status === 'missed') {
+          continue
+        }
+        if (!occ.start_time && s.local_start_time) {
+          occ.start_time = localWallToIso(ymd, s.local_start_time, tzCtx)
+          occ.end_time = new Date(new Date(occ.start_time).getTime() + occ.duration_minutes * 60000).toISOString()
+        }
+        if (!occ.start_time) {
+          if (!dayWindows) {
+            dayWindows = buildWorkingWindowsJS({
+              startDateStr: ymd,
+              horizonDays: 1,
+              wakeTime: userPrefs.wake_time || '06:00',
+              sleepTime: userPrefs.sleep_time || '23:00',
+              unavailableWindows: userPrefs.unavailable_windows || [],
+              tzCtx,
+              minStartMs: 0,
+            })
+          }
+          const dlMs = occ.deadline ? parseIsoMs(occ.deadline) : null
+          const slot = findBestWindowForDuration({
+            durMin: occ.duration_minutes,
+            workingWindows: dayWindows,
+            occupied,
+            earliestMs: 0,
+            deadlineMs: dlMs,
+            preferStartMs: null,
+            prefPeriod: occ.preferred_period || userPrefs.preferred_period || null,
+            tzCtx,
+            taskObj: occ,
+          })
+          if (slot) {
+            occ.start_time = new Date(slot.start).toISOString()
+            occ.end_time = new Date(slot.end).toISOString()
+          }
+        }
+        if (occ.start_time && occ.end_time) {
+          projected.push(occ)
+          occupied.push(occ)
+          materializedKeys.add(`${s.id}:${ymd}`)
+        }
+      }
+    }
+  }
+
+  return projected
+}
+
+/**
+ * Automatically materializes upcoming actionable sessions within `[today .. +(windowDays-1)]`
+ * as calendar time advances, strictly algorithmically (zero AI calls) and idempotently.
+ */
+export async function ensureRollingWindowMaterializedJS(
+  supabase,
+  userId,
+  { rawItems = null, seriesList = null, userPrefs = {}, tzCtx, windowDays = 14, alreadyLocked = false } = {}
+) {
+  if (!supabase || !userId || typeof supabase.rpc !== 'function') {
+    return { inserted: [], rawItems: rawItems || [], synced: false }
+  }
+  const activeSeries = (seriesList || []).filter((s) => s && s.status === 'active')
+  if (activeSeries.length === 0) {
+    return { inserted: [], rawItems: rawItems || [], synced: false }
+  }
+
+  const checkMissing = (itemsNow, sListNow) => {
+    const missing = []
+    let running = [...(itemsNow || [])]
+    for (const s of sListNow) {
+      if (!s || s.status !== 'active') continue
+      const mat = buildSeriesMaterializedInserts(s, running, userPrefs, tzCtx, { windowDays, userId })
+      if (mat.inserts.length > 0) {
+        missing.push(...mat.inserts)
+        running = [...running, ...mat.inserts]
+      }
+    }
+    return missing
+  }
+
+  // Fast pure in-memory pre-check avoids acquiring any DB lock on normal steady-state refreshes!
+  if (rawItems) {
+    const preMissing = checkMissing(rawItems, activeSeries)
+    if (preMissing.length === 0) {
+      return { inserted: [], rawItems, synced: false }
+    }
+  }
+
+  const runMaterialize = async () => {
+    // Re-read authoritative items + series inside lock to prevent any duplicate materialization across workers
+    const [{ data: freshRows }, freshSeries, uAuth] = await Promise.all([
+      supabase.from('schedule_items').select('*').eq('user_id', userId).neq('status', 'cancelled'),
+      fetchRecurrenceSeriesJS(supabase, userId),
+      supabase.auth.admin.getUserById(userId).catch(() => ({ data: null })),
+    ])
+    const schedMetaMap = uAuth?.data?.user?.user_metadata?.task_sched_meta || {}
+    const itemsNow = Array.isArray(freshRows)
+      ? freshRows.map((r) => ({ ...(schedMetaMap[r.id] || {}), ...r }))
+      : (rawItems || [])
+    const missing = checkMissing(itemsNow, freshSeries)
+    if (missing.length === 0) {
+      return { inserted: [], rawItems: itemsNow, synced: false }
+    }
+    const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+      inserts: missing,
+      lockKey: `user:${userId}`,
+    })
+    return {
+      inserted: mut.inserted || [],
+      rawItems: [...itemsNow, ...(mut.inserted || [])],
+      synced: (mut.inserted || []).length > 0,
+    }
+  }
+
+  if (alreadyLocked) return runMaterialize()
+  return withUserLockJS(supabase, userId, null, () => runMaterialize())
 }
 
 // ── Recurrence Series Store (006 Table + Seamless Pre-006 UserMetadata Fallback) ──
