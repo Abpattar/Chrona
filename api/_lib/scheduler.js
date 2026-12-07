@@ -14,6 +14,14 @@
  * - Complete plan validation & atomic rollback persistence
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+const _activeLockStorage = new AsyncLocalStorage()
+
+export function getActiveLockContext() {
+  return _activeLockStorage.getStore() || null
+}
+
 export function parseIsoMs(val) {
   if (!val) return NaN
   if (val instanceof Date) return val.getTime()
@@ -1556,7 +1564,7 @@ function isMissingRpcError(err) {
   )
 }
 
-async function withUpstashLockAndIdempotency(userId, idempotencyKey, fn) {
+async function withUpstashLockAndIdempotency(userId, idempotencyKey, fn, { ttlSeconds = 30 } = {}) {
   const idemKey = idempotencyKey ? `chrona:idem:${userId}:${String(idempotencyKey).trim()}` : null
   if (idemKey) {
     const hit = await upstashCmd(['GET', idemKey])
@@ -1568,64 +1576,125 @@ async function withUpstashLockAndIdempotency(userId, idempotencyKey, fn) {
   }
 
   const redisLockKey = `chrona:lock:${userId}`
+  const redisFenceKey = `chrona:fence:${userId}`
   const ownerId = `vercel-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-  let acquired = false
+  let fenceToken = null
   const deadlineMs = Date.now() + 10000
   let delayMs = 60
 
+  const acquireLua =
+    "if redis.call('exists', KEYS[1]) == 0 then local tok = redis.call('incr', KEYS[2]); redis.call('set', KEYS[1], ARGV[1] .. ':' .. tok, 'EX', tonumber(ARGV[2])); return tok else return 0 end"
+
   while (Date.now() < deadlineMs) {
-    const res = await upstashCmd(['SET', redisLockKey, ownerId, 'NX', 'EX', 30])
+    const res = await upstashCmd(['EVAL', acquireLua, '2', redisLockKey, redisFenceKey, ownerId, String(Math.max(5, ttlSeconds))])
     if (!res.available) {
       throw new Error('Neither PostgreSQL lock RPC nor Upstash Redis is configured for distributed locking.')
     }
-    if (res.result === 'OK') {
-      acquired = true
+    const tok = Number(res.result || 0)
+    if (tok > 0) {
+      fenceToken = tok
       break
     }
     await new Promise((r) => setTimeout(r, delayMs + Math.floor(Math.random() * 40)))
     delayMs = Math.min(350, Math.round(delayMs * 1.4))
   }
 
-  if (!acquired) {
+  if (!fenceToken) {
     throw new Error('Could not acquire distributed schedule lock: another update is currently in progress. Please retry.')
   }
 
+  const ownerVal = `${ownerId}:${fenceToken}`
+  const lockCtx = {
+    backend: 'upstash_redis',
+    userId,
+    lockKey: redisLockKey,
+    fenceKey: redisFenceKey,
+    ownerId,
+    ownerVal,
+    fenceToken,
+    idempotencyKey: idempotencyKey ? String(idempotencyKey).trim() : null,
+    lost: false,
+    async assertFenceActive() {
+      if (this.lost) {
+        throw new Error(`Stale distributed lock/fencing token (${fenceToken}): lock expired before commit.`)
+      }
+      const curFence = await upstashCmd(['GET', redisFenceKey])
+      if (curFence.available && curFence.result !== null && Number(curFence.result) > fenceToken) {
+        this.lost = true
+        throw new Error(`Stale fencing token ${fenceToken} superseded by ${curFence.result}: aborting stale commit.`)
+      }
+    },
+  }
+
+  const renewEveryMs = Math.max(1000, Math.floor((Math.max(5, ttlSeconds) * 1000) / 3))
+  const renewLua =
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('expire', KEYS[1], tonumber(ARGV[2])) else return 0 end"
+  const renewTimer = setInterval(async () => {
+    try {
+      const rr = await upstashCmd(['EVAL', renewLua, '1', redisLockKey, ownerVal, String(Math.max(5, ttlSeconds))])
+      if (Number(rr.result || 0) !== 1) {
+        lockCtx.lost = true
+        clearInterval(renewTimer)
+      }
+    } catch {
+      lockCtx.lost = true
+      clearInterval(renewTimer)
+    }
+  }, renewEveryMs)
+  if (typeof renewTimer.unref === 'function') renewTimer.unref()
+
   try {
-    const out = await fn()
+    // Recheck idempotency AFTER acquiring the distributed lock so concurrent waiters see winner's result
+    if (idemKey) {
+      const postLockHit = await upstashCmd(['GET', idemKey])
+      if (postLockHit.available && typeof postLockHit.result === 'string' && postLockHit.result.length > 0) {
+        try {
+          return JSON.parse(postLockHit.result)
+        } catch {}
+      }
+    }
+
+    const out = await _activeLockStorage.run(lockCtx, () => fn(lockCtx))
     if (idemKey) {
       await upstashCmd(['SET', idemKey, JSON.stringify(out ?? null), 'EX', 300]).catch(() => {})
     }
     return out
   } finally {
+    clearInterval(renewTimer)
     await upstashCmd([
       'EVAL',
       "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
       '1',
       redisLockKey,
-      ownerId,
+      ownerVal,
     ]).catch(() => {})
   }
 }
 
 /**
- * Distributed per-user concurrency lock and idempotency barrier backed by PostgreSQL RPCs
- * (`chrona_acquire_distributed_lock`, `chrona_release_distributed_lock`,
- *  `chrona_get_idempotency`, `chrona_set_idempotency`), with Upstash Redis REST fallback
- * across Vercel instances if SQL migration 005 RPCs are not yet deployed.
- * Signature: `withUserLockJS(supabase, userId, idempotencyKey, fn)`
+ * Distributed per-user concurrency lock, heartbeat renewal, fencing barrier, and
+ * post-acquire idempotency recheck backed by PostgreSQL RPCs
+ * (`chrona_acquire_distributed_lock`, `chrona_renew_distributed_lock`,
+ *  `chrona_release_distributed_lock`, `chrona_get_idempotency`, `chrona_set_idempotency`),
+ * with Upstash Redis REST fallback across Vercel instances when migration 005 is not deployed.
+ * Signature: `withUserLockJS(supabase, userId, idempotencyKey, fn, options)`
  */
-export async function withUserLockJS(supabaseOrUserId, userIdOrKey, keyOrFn, maybeFn) {
+export async function withUserLockJS(supabaseOrUserId, userIdOrKey, keyOrFn, maybeFn, options = {}) {
   let supabase = supabaseOrUserId
   let userId = userIdOrKey
   let idempotencyKey = keyOrFn
   let fn = maybeFn
+  let opts = options || {}
   // Support 3-arg local unit tests only when no supabase client is passed
   if (typeof supabaseOrUserId === 'string') {
     supabase = null
     userId = supabaseOrUserId
     idempotencyKey = userIdOrKey
     fn = keyOrFn
+    opts = maybeFn || {}
   }
+
+  const ttlSeconds = Math.max(5, Number(opts.ttlSeconds) || 30)
 
   if (!supabase || typeof supabase.rpc !== 'function') {
     const prev = _localQueueFallback.get(userId) || Promise.resolve()
@@ -1642,7 +1711,7 @@ export async function withUserLockJS(supabaseOrUserId, userIdOrKey, keyOrFn, may
     })
     if (idemErr) {
       if (isMissingRpcError(idemErr) && process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
-        return withUpstashLockAndIdempotency(userId, idempotencyKey, fn)
+        return withUpstashLockAndIdempotency(userId, idempotencyKey, fn, { ttlSeconds })
       }
       throw new Error(`Distributed idempotency lookup failed: ${idemErr.message}`)
     }
@@ -1654,6 +1723,7 @@ export async function withUserLockJS(supabaseOrUserId, userIdOrKey, keyOrFn, may
   const lockKey = `user:${userId}`
   const ownerId = `vercel-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
   let acquired = false
+  let fenceToken = null
   const deadlineMs = Date.now() + 10000
   let delayMs = 60
 
@@ -1661,18 +1731,19 @@ export async function withUserLockJS(supabaseOrUserId, userIdOrKey, keyOrFn, may
     const { data: gotLock, error: lockErr } = await supabase.rpc('chrona_acquire_distributed_lock', {
       p_lock_key: lockKey,
       p_owner_id: ownerId,
-      p_ttl_seconds: 30,
+      p_ttl_seconds: ttlSeconds,
     })
     if (lockErr) {
       if (isMissingRpcError(lockErr) && process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
-        return withUpstashLockAndIdempotency(userId, idempotencyKey, fn)
+        return withUpstashLockAndIdempotency(userId, idempotencyKey, fn, { ttlSeconds })
       }
       throw new Error(
         `Database distributed lock RPC 'chrona_acquire_distributed_lock' failed: ${lockErr.message}`
       )
     }
-    if (gotLock === true) {
+    if (gotLock === true || (gotLock && gotLock.acquired === true)) {
       acquired = true
+      fenceToken = gotLock?.fence_token !== undefined ? Number(gotLock.fence_token) : 1
       break
     }
     await new Promise((r) => setTimeout(r, delayMs + Math.floor(Math.random() * 40)))
@@ -1683,8 +1754,59 @@ export async function withUserLockJS(supabaseOrUserId, userIdOrKey, keyOrFn, may
     throw new Error('Could not acquire distributed schedule lock: another update is currently in progress. Please retry.')
   }
 
+  const lockCtx = {
+    backend: 'postgres_rpc',
+    userId,
+    lockKey,
+    ownerId,
+    fenceToken,
+    idempotencyKey: idemKey,
+    lost: false,
+    async assertFenceActive() {
+      if (this.lost) {
+        throw new Error(`Stale distributed lock/fencing token (${fenceToken}): lock expired during processing.`)
+      }
+    },
+  }
+
+  const renewEveryMs = Math.max(1000, Math.floor((ttlSeconds * 1000) / 3))
+  const renewTimer = setInterval(async () => {
+    try {
+      const { data: ok, error } = await supabase.rpc('chrona_renew_distributed_lock', {
+        p_lock_key: lockKey,
+        p_owner_id: ownerId,
+        p_fence_token: fenceToken,
+        p_ttl_seconds: ttlSeconds,
+      })
+      if (error) {
+        if (!isMissingRpcError(error)) {
+          lockCtx.lost = true
+          clearInterval(renewTimer)
+        }
+      } else if (ok !== true) {
+        lockCtx.lost = true
+        clearInterval(renewTimer)
+      }
+    } catch {
+      lockCtx.lost = true
+      clearInterval(renewTimer)
+    }
+  }, renewEveryMs)
+  if (typeof renewTimer.unref === 'function') renewTimer.unref()
+
   try {
-    const result = await fn()
+    // Recheck idempotency AFTER acquiring distributed lock so concurrent waiters immediately see committed winner!
+    if (idemKey) {
+      const { data: postHit } = await supabase.rpc('chrona_get_idempotency', {
+        p_user_id: userId,
+        p_idempotency_key: idemKey,
+      })
+      if (postHit && postHit.hit && postHit.result !== undefined) {
+        return postHit.result
+      }
+    }
+
+    const result = await _activeLockStorage.run(lockCtx, () => fn(lockCtx))
     if (idemKey) {
       await supabase.rpc('chrona_set_idempotency', {
         p_user_id: userId,
@@ -1695,10 +1817,12 @@ export async function withUserLockJS(supabaseOrUserId, userIdOrKey, keyOrFn, may
     }
     return result
   } finally {
+    clearInterval(renewTimer)
     try {
       await supabase.rpc('chrona_release_distributed_lock', {
         p_lock_key: lockKey,
         p_owner_id: ownerId,
+        p_fence_token: fenceToken,
       })
     } catch (relErr) {
       console.warn('Distributed lock release warning:', relErr.message)
@@ -1975,7 +2099,15 @@ async function applyPreMigrationWithMetadata(supabase, userId, cleanInserts, cle
 export async function applyScheduleMutationsAtomicJS(
   supabase,
   userId,
-  { inserts = [], updates = [], deletes = [], lockKey = null, idempotencyKey = null }
+  {
+    inserts = [],
+    updates = [],
+    deletes = [],
+    lockKey = null,
+    idempotencyKey = null,
+    expectedFenceToken = null,
+    idempotencyPayload = null,
+  }
 ) {
   const cleanInserts = (inserts || []).map((r) => toDbScheduleRow(r, userId))
   const cleanUpdates = (updates || [])
@@ -1983,12 +2115,21 @@ export async function applyScheduleMutationsAtomicJS(
     .map((u) => ({ id: u.id, patch: toDbSchedulePatch(u.patch) }))
   const cleanDeletes = [...new Set((deletes || []).filter(Boolean))]
 
+  const activeLock = getActiveLockContext()
+  if (activeLock && typeof activeLock.assertFenceActive === 'function') {
+    await activeLock.assertFenceActive()
+  }
+
+  const effFence = expectedFenceToken ?? activeLock?.fenceToken ?? null
+  const effIdem = idempotencyKey ?? activeLock?.idempotencyKey ?? null
+
   if (!supabase) {
     return {
       inserted: cleanInserts.map((r, i) => ({ id: `local-${Date.now()}-${i}`, ...r })),
       updated: cleanUpdates.map((u) => ({ id: u.id, ...u.patch })),
       deletedCount: cleanDeletes.length,
       transaction: 'in_memory_no_db',
+      fence_token: effFence,
     }
   }
 
@@ -2002,11 +2143,16 @@ export async function applyScheduleMutationsAtomicJS(
     p_updates: cleanUpdates,
     p_deletes: cleanDeletes,
     p_lock_key: lockKey || `user:${userId}`,
-    p_idempotency_key: idempotencyKey || null,
+    p_idempotency_key: effIdem,
+    p_expected_fence_token: effFence,
+    p_idempotency_payload: idempotencyPayload || null,
   })
 
   if (error) {
     if (isMissingRpcError(error)) {
+      if (activeLock && typeof activeLock.assertFenceActive === 'function') {
+        await activeLock.assertFenceActive()
+      }
       return applyPreMigrationWithMetadata(supabase, userId, cleanInserts, cleanUpdates, cleanDeletes)
     }
     throw new Error(
@@ -2021,5 +2167,6 @@ export async function applyScheduleMutationsAtomicJS(
     deletedCount: Number(data?.deletedCount ?? cleanDeletes.length),
     transaction: data?.transaction || 'postgres_rpc',
     idempotent_replay: Boolean(data?.idempotent_replay),
+    fence_token: data?.fence_token ?? effFence,
   }
 }

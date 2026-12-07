@@ -33,13 +33,19 @@ CREATE INDEX IF NOT EXISTS idx_schedule_items_active_user
   ON public.schedule_items (user_id, start_time)
   WHERE status <> 'cancelled';
 
--- 2. DISTRIBUTED LOCKS TABLE FOR MULTI-INSTANCE VERCEL CONCURRENCY
+-- 2. DISTRIBUTED LOCKS TABLE WITH MONOTONIC FENCING TOKENS FOR MULTI-INSTANCE VERCEL CONCURRENCY
 CREATE TABLE IF NOT EXISTS public.schedule_locks (
-  lock_key    TEXT PRIMARY KEY,
-  owner_id    TEXT NOT NULL,
-  acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  expires_at  TIMESTAMPTZ NOT NULL
+  lock_key              TEXT PRIMARY KEY,
+  owner_id              TEXT,
+  fence_token           BIGINT NOT NULL DEFAULT 1,
+  committed_fence_token BIGINT NOT NULL DEFAULT 0,
+  acquired_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.schedule_locks ALTER COLUMN owner_id DROP NOT NULL;
+ALTER TABLE public.schedule_locks ADD COLUMN IF NOT EXISTS fence_token BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE public.schedule_locks ADD COLUMN IF NOT EXISTS committed_fence_token BIGINT NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_schedule_locks_expires
   ON public.schedule_locks (expires_at);
@@ -70,10 +76,52 @@ DO $$ BEGIN
     WITH CHECK ((select auth.uid()) = user_id);
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
--- 4. DISTRIBUTED LOCK RPCs
+-- 4. DISTRIBUTED LOCK RPCs (WITH MONOTONIC FENCING TOKENS & HEARTBEAT RENEWAL)
+DROP FUNCTION IF EXISTS public.chrona_acquire_distributed_lock(TEXT, TEXT, INT);
 CREATE OR REPLACE FUNCTION public.chrona_acquire_distributed_lock(
   p_lock_key TEXT,
   p_owner_id TEXT,
+  p_ttl_seconds INT DEFAULT 30
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_row public.schedule_locks%ROWTYPE;
+  v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  v_uid TEXT := COALESCE((SELECT auth.uid())::text, '');
+BEGIN
+  IF v_role <> 'service_role' AND (v_uid = '' OR p_lock_key <> ('user:' || v_uid)) THEN
+    RAISE EXCEPTION 'Unauthorized lock acquisition';
+  END IF;
+
+  INSERT INTO public.schedule_locks (lock_key, owner_id, fence_token, committed_fence_token, acquired_at, expires_at)
+  VALUES (p_lock_key, p_owner_id, 1, 0, NOW(), NOW() + make_interval(secs => GREATEST(5, p_ttl_seconds)))
+  ON CONFLICT (lock_key) DO UPDATE
+    SET owner_id = EXCLUDED.owner_id,
+        fence_token = public.schedule_locks.fence_token + 1,
+        acquired_at = NOW(),
+        expires_at = EXCLUDED.expires_at
+    WHERE public.schedule_locks.owner_id IS NULL
+       OR public.schedule_locks.expires_at < NOW()
+       OR public.schedule_locks.owner_id = EXCLUDED.owner_id
+  RETURNING * INTO v_row;
+
+  IF NOT FOUND OR v_row.owner_id IS DISTINCT FROM p_owner_id THEN
+    RETURN jsonb_build_object('acquired', false, 'fence_token', NULL);
+  END IF;
+
+  RETURN jsonb_build_object('acquired', true, 'fence_token', v_row.fence_token);
+END;
+$$;
+
+DROP FUNCTION IF EXISTS public.chrona_renew_distributed_lock(TEXT, TEXT, BIGINT, INT);
+CREATE OR REPLACE FUNCTION public.chrona_renew_distributed_lock(
+  p_lock_key TEXT,
+  p_owner_id TEXT,
+  p_fence_token BIGINT,
   p_ttl_seconds INT DEFAULT 30
 )
 RETURNS BOOLEAN
@@ -82,31 +130,31 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_owner TEXT;
+  v_updated INT;
   v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
   v_uid TEXT := COALESCE((SELECT auth.uid())::text, '');
 BEGIN
   IF v_role <> 'service_role' AND (v_uid = '' OR p_lock_key <> ('user:' || v_uid)) THEN
-    RAISE EXCEPTION 'Unauthorized lock acquisition';
+    RAISE EXCEPTION 'Unauthorized lock renewal';
   END IF;
 
-  INSERT INTO public.schedule_locks (lock_key, owner_id, acquired_at, expires_at)
-  VALUES (p_lock_key, p_owner_id, NOW(), NOW() + make_interval(secs => GREATEST(5, p_ttl_seconds)))
-  ON CONFLICT (lock_key) DO UPDATE
-    SET owner_id = EXCLUDED.owner_id,
-        acquired_at = NOW(),
-        expires_at = EXCLUDED.expires_at
-    WHERE public.schedule_locks.expires_at < NOW()
-       OR public.schedule_locks.owner_id = EXCLUDED.owner_id
-  RETURNING owner_id INTO v_owner;
-
-  RETURN v_owner = p_owner_id;
+  UPDATE public.schedule_locks
+  SET expires_at = NOW() + make_interval(secs => GREATEST(5, p_ttl_seconds))
+  WHERE lock_key = p_lock_key
+    AND owner_id = p_owner_id
+    AND fence_token = p_fence_token
+    AND expires_at > NOW();
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+  RETURN v_updated > 0;
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.chrona_release_distributed_lock(TEXT, TEXT);
+DROP FUNCTION IF EXISTS public.chrona_release_distributed_lock(TEXT, TEXT, BIGINT);
 CREATE OR REPLACE FUNCTION public.chrona_release_distributed_lock(
   p_lock_key TEXT,
-  p_owner_id TEXT
+  p_owner_id TEXT,
+  p_fence_token BIGINT DEFAULT NULL
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -114,7 +162,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_deleted INT;
+  v_released INT;
   v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
   v_uid TEXT := COALESCE((SELECT auth.uid())::text, '');
 BEGIN
@@ -122,10 +170,14 @@ BEGIN
     RAISE EXCEPTION 'Unauthorized lock release';
   END IF;
 
-  DELETE FROM public.schedule_locks
-  WHERE lock_key = p_lock_key AND owner_id = p_owner_id;
-  GET DIAGNOSTICS v_deleted = ROW_COUNT;
-  RETURN v_deleted > 0;
+  UPDATE public.schedule_locks
+  SET owner_id = NULL,
+      expires_at = '-infinity'::timestamptz
+  WHERE lock_key = p_lock_key
+    AND owner_id = p_owner_id
+    AND (p_fence_token IS NULL OR fence_token = p_fence_token);
+  GET DIAGNOSTICS v_released = ROW_COUNT;
+  RETURN v_released > 0;
 END;
 $$;
 
@@ -195,6 +247,8 @@ END;
 $$;
 
 -- 5. GENUINE ATOMIC POSTGRES TRANSACTION FOR ALL SCHEDULE MUTATIONS
+DROP FUNCTION IF EXISTS public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT);
+DROP FUNCTION IF EXISTS public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB);
 CREATE OR REPLACE FUNCTION public.chrona_apply_schedule_mutations(
   p_user_id UUID,
   p_inserts JSONB DEFAULT '[]'::jsonb,
@@ -202,7 +256,9 @@ CREATE OR REPLACE FUNCTION public.chrona_apply_schedule_mutations(
   p_deletes UUID[] DEFAULT '{}'::uuid[],
   p_lock_key TEXT DEFAULT NULL,
   p_idempotency_key TEXT DEFAULT NULL,
-  p_idempotency_ttl_seconds INT DEFAULT 300
+  p_idempotency_ttl_seconds INT DEFAULT 300,
+  p_expected_fence_token BIGINT DEFAULT NULL,
+  p_idempotency_payload JSONB DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -211,6 +267,8 @@ SET search_path = public
 AS $$
 DECLARE
   v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  v_eff_lock TEXT := COALESCE(p_lock_key, 'user:' || p_user_id::text);
+  v_lock public.schedule_locks%ROWTYPE;
   v_existing_idem JSONB;
   v_del_ids UUID[] := '{}'::uuid[];
   v_upd JSONB;
@@ -222,13 +280,32 @@ DECLARE
   v_ins_row public.schedule_items%ROWTYPE;
   v_ins_out JSONB := '[]'::jsonb;
   v_result JSONB;
+  v_idem_store JSONB;
 BEGIN
   IF v_role <> 'service_role' AND (SELECT auth.uid()) IS DISTINCT FROM p_user_id THEN
     RAISE EXCEPTION 'Unauthorized schedule mutation attempt';
   END IF;
 
   -- Serialize concurrent transactions per user/lock inside PostgreSQL
-  PERFORM pg_advisory_xact_lock(hashtext('chrona:' || COALESCE(p_lock_key, p_user_id::text)));
+  PERFORM pg_advisory_xact_lock(hashtext('chrona:' || v_eff_lock));
+
+  -- Enforce monotonic fencing token to prevent stale commits when AI/work exceeds TTL
+  IF p_expected_fence_token IS NOT NULL THEN
+    SELECT * INTO v_lock
+    FROM public.schedule_locks
+    WHERE lock_key = v_eff_lock
+    FOR UPDATE;
+
+    IF FOUND THEN
+      IF p_expected_fence_token < v_lock.fence_token OR p_expected_fence_token <= v_lock.committed_fence_token THEN
+        RAISE EXCEPTION 'Stale fencing token % (active=%, committed=%) for lock %',
+          p_expected_fence_token, v_lock.fence_token, v_lock.committed_fence_token, v_eff_lock;
+      END IF;
+      UPDATE public.schedule_locks
+      SET committed_fence_token = GREATEST(committed_fence_token, p_expected_fence_token)
+      WHERE lock_key = v_eff_lock;
+    END IF;
+  END IF;
 
   IF p_idempotency_key IS NOT NULL AND length(trim(p_idempotency_key)) > 0 THEN
     DELETE FROM public.schedule_idempotency WHERE expires_at < NOW();
@@ -347,15 +424,17 @@ BEGIN
     'updated', v_upd_out,
     'deleted_ids', to_jsonb(v_del_ids),
     'deletedCount', COALESCE(array_length(v_del_ids, 1), 0),
-    'transaction', 'postgres_rpc'
+    'transaction', 'postgres_rpc',
+    'fence_token', p_expected_fence_token
   );
 
   IF p_idempotency_key IS NOT NULL AND length(trim(p_idempotency_key)) > 0 THEN
+    v_idem_store := COALESCE(p_idempotency_payload, jsonb_build_object('__mutation_only', true)) || jsonb_build_object('__mutation', v_result);
     INSERT INTO public.schedule_idempotency (user_id, idempotency_key, result_json, created_at, expires_at)
     VALUES (
       p_user_id,
       p_idempotency_key,
-      v_result,
+      v_idem_store,
       NOW(),
       NOW() + make_interval(secs => GREATEST(10, p_idempotency_ttl_seconds))
     )
@@ -371,8 +450,11 @@ $$;
 REVOKE ALL ON FUNCTION public.chrona_acquire_distributed_lock(TEXT, TEXT, INT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.chrona_acquire_distributed_lock(TEXT, TEXT, INT) TO authenticated, service_role;
 
-REVOKE ALL ON FUNCTION public.chrona_release_distributed_lock(TEXT, TEXT) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.chrona_release_distributed_lock(TEXT, TEXT) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.chrona_renew_distributed_lock(TEXT, TEXT, BIGINT, INT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.chrona_renew_distributed_lock(TEXT, TEXT, BIGINT, INT) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.chrona_release_distributed_lock(TEXT, TEXT, BIGINT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.chrona_release_distributed_lock(TEXT, TEXT, BIGINT) TO authenticated, service_role;
 
 REVOKE ALL ON FUNCTION public.chrona_get_idempotency(UUID, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.chrona_get_idempotency(UUID, TEXT) TO authenticated, service_role;
@@ -380,5 +462,5 @@ GRANT EXECUTE ON FUNCTION public.chrona_get_idempotency(UUID, TEXT) TO authentic
 REVOKE ALL ON FUNCTION public.chrona_set_idempotency(UUID, TEXT, JSONB, INT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.chrona_set_idempotency(UUID, TEXT, JSONB, INT) TO authenticated, service_role;
 
-REVOKE ALL ON FUNCTION public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.chrona_apply_schedule_mutations(UUID, JSONB, JSONB, UUID[], TEXT, TEXT, INT, BIGINT, JSONB) TO authenticated, service_role;

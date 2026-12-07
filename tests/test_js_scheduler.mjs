@@ -55,14 +55,34 @@ async function withMockSupabaseHttpServer(initialRows, fn) {
   function execRpc(rpcName, params = {}) {
     if (rpcName === 'chrona_acquire_distributed_lock') {
       const k = params.p_lock_key
-      const cur = locks.get(k)
-      if (cur && cur.expiresAt > Date.now() && cur.owner !== params.p_owner_id) return { status: 200, body: false }
-      locks.set(k, { owner: params.p_owner_id, expiresAt: Date.now() + (params.p_ttl_seconds || 30) * 1000 })
+      const cur = locks.get(k) || { owner: null, expiresAt: 0, fenceToken: 0, committedFenceToken: 0 }
+      if (cur.owner && cur.expiresAt > Date.now() && cur.owner !== params.p_owner_id) {
+        return { status: 200, body: { acquired: false, fence_token: cur.fenceToken } }
+      }
+      const nextFence = (cur.fenceToken || 0) + 1
+      locks.set(k, {
+        owner: params.p_owner_id,
+        expiresAt: Date.now() + (params.p_ttl_seconds || 30) * 1000,
+        fenceToken: nextFence,
+        committedFenceToken: cur.committedFenceToken || 0,
+      })
+      return { status: 200, body: { acquired: true, fence_token: nextFence } }
+    }
+    if (rpcName === 'chrona_renew_distributed_lock') {
+      const cur = locks.get(params.p_lock_key)
+      if (!cur || cur.owner !== params.p_owner_id || Number(cur.fenceToken) !== Number(params.p_fence_token) || cur.expiresAt <= Date.now()) {
+        return { status: 200, body: false }
+      }
+      cur.expiresAt = Date.now() + (params.p_ttl_seconds || 30) * 1000
       return { status: 200, body: true }
     }
     if (rpcName === 'chrona_release_distributed_lock') {
       const k = params.p_lock_key
-      if (locks.get(k)?.owner === params.p_owner_id) locks.delete(k)
+      const cur = locks.get(k)
+      if (cur && cur.owner === params.p_owner_id && (params.p_fence_token == null || Number(cur.fenceToken) === Number(params.p_fence_token))) {
+        cur.owner = null
+        cur.expiresAt = 0
+      }
       return { status: 200, body: true }
     }
     if (rpcName === 'chrona_get_idempotency') {
@@ -78,6 +98,20 @@ async function withMockSupabaseHttpServer(initialRows, fn) {
     }
     if (rpcName === 'chrona_apply_schedule_mutations') {
       const uid = params.p_user_id
+      const lk = params.p_lock_key || `user:${uid}`
+      const curLock = locks.get(lk)
+      const expFence = params.p_expected_fence_token != null ? Number(params.p_expected_fence_token) : null
+      if (expFence !== null && curLock) {
+        if (expFence < curLock.fenceToken || expFence <= curLock.committedFenceToken) {
+          return { status: 400, body: { message: `Stale fencing token ${expFence} rejected (current=${curLock.fenceToken}, committed=${curLock.committedFenceToken})` } }
+        }
+      }
+      if (params.p_idempotency_key) {
+        const hit = idempotency.get(`${uid}:${params.p_idempotency_key}`)
+        if (hit && hit.expiresAt > Date.now()) {
+          return { status: 200, body: { ...hit.result, idempotent_replay: true } }
+        }
+      }
       const snapshot = rows.map((r) => ({ ...r }))
       try {
         const delIds = new Set(params.p_deletes || [])
@@ -106,7 +140,15 @@ async function withMockSupabaseHttpServer(initialRows, fn) {
           rows.push(row)
           inserted.push({ ...row })
         }
-        return { status: 200, body: { inserted, updated, deleted_ids, deletedCount: deleted_ids.length, transaction: 'postgres_rpc' } }
+        if (expFence !== null && curLock) curLock.committedFenceToken = Math.max(curLock.committedFenceToken || 0, expFence)
+        const out = { inserted, updated, deleted_ids, deletedCount: deleted_ids.length, transaction: 'postgres_rpc', idempotent_replay: false, fence_token: expFence }
+        if (params.p_idempotency_key) {
+          idempotency.set(`${uid}:${params.p_idempotency_key}`, {
+            result: params.p_idempotency_payload || out,
+            expiresAt: Date.now() + 300000,
+          })
+        }
+        return { status: 200, body: out }
       } catch (e) {
         rows.length = 0
         rows.push(...snapshot)
@@ -347,16 +389,33 @@ function createMockSupabase({ initialRows = [], failOnOp = null, failOnRpc = nul
       }
       if (rpcName === 'chrona_acquire_distributed_lock') {
         const k = params.p_lock_key
-        const cur = state.locks.get(k)
-        if (cur && cur.expiresAt > Date.now() && cur.owner !== params.p_owner_id) {
+        const cur = state.locks.get(k) || { owner: null, expiresAt: 0, fenceToken: 0, committedFenceToken: 0 }
+        if (cur.owner && cur.expiresAt > Date.now() && cur.owner !== params.p_owner_id) {
+          return { data: { acquired: false, fence_token: cur.fenceToken }, error: null }
+        }
+        const nextFence = (cur.fenceToken || 0) + 1
+        state.locks.set(k, {
+          owner: params.p_owner_id,
+          expiresAt: Date.now() + (params.p_ttl_seconds || 30) * 1000,
+          fenceToken: nextFence,
+          committedFenceToken: cur.committedFenceToken || 0,
+        })
+        return { data: { acquired: true, fence_token: nextFence }, error: null }
+      }
+      if (rpcName === 'chrona_renew_distributed_lock') {
+        const cur = state.locks.get(params.p_lock_key)
+        if (!cur || cur.owner !== params.p_owner_id || Number(cur.fenceToken) !== Number(params.p_fence_token) || cur.expiresAt <= Date.now()) {
           return { data: false, error: null }
         }
-        state.locks.set(k, { owner: params.p_owner_id, expiresAt: Date.now() + (params.p_ttl_seconds || 30) * 1000 })
+        cur.expiresAt = Date.now() + (params.p_ttl_seconds || 30) * 1000
         return { data: true, error: null }
       }
       if (rpcName === 'chrona_release_distributed_lock') {
-        const k = params.p_lock_key
-        if (state.locks.get(k)?.owner === params.p_owner_id) state.locks.delete(k)
+        const cur = state.locks.get(params.p_lock_key)
+        if (cur && cur.owner === params.p_owner_id && (params.p_fence_token == null || Number(cur.fenceToken) === Number(params.p_fence_token))) {
+          cur.owner = null
+          cur.expiresAt = 0
+        }
         return { data: true, error: null }
       }
       if (rpcName === 'chrona_get_idempotency') {
@@ -372,6 +431,17 @@ function createMockSupabase({ initialRows = [], failOnOp = null, failOnRpc = nul
       }
       if (rpcName === 'chrona_apply_schedule_mutations') {
         const uid = params.p_user_id
+        const lk = params.p_lock_key || `user:${uid}`
+        const curLock = state.locks.get(lk)
+        const expFence = params.p_expected_fence_token != null ? Number(params.p_expected_fence_token) : null
+        if (expFence !== null && curLock) {
+          if (expFence < curLock.fenceToken || expFence <= curLock.committedFenceToken) {
+            return {
+              data: null,
+              error: { message: `Stale fencing token ${expFence} rejected (current=${curLock.fenceToken}, committed=${curLock.committedFenceToken})` },
+            }
+          }
+        }
         if (params.p_idempotency_key) {
           const hit = state.idempotency.get(`${uid}:${params.p_idempotency_key}`)
           if (hit && hit.expiresAt > Date.now()) {
@@ -407,9 +477,13 @@ function createMockSupabase({ initialRows = [], failOnOp = null, failOnRpc = nul
             state.rows.push(row)
             inserted.push({ ...row })
           }
-          const out = { inserted, updated, deleted_ids, deletedCount: deleted_ids.length, transaction: 'postgres_rpc' }
+          if (expFence !== null && curLock) curLock.committedFenceToken = Math.max(curLock.committedFenceToken || 0, expFence)
+          const out = { inserted, updated, deleted_ids, deletedCount: deleted_ids.length, transaction: 'postgres_rpc', idempotent_replay: false, fence_token: expFence }
           if (params.p_idempotency_key) {
-            state.idempotency.set(`${uid}:${params.p_idempotency_key}`, { result: out, expiresAt: Date.now() + 300000 })
+            state.idempotency.set(`${uid}:${params.p_idempotency_key}`, {
+              result: params.p_idempotency_payload || out,
+              expiresAt: Date.now() + 300000,
+            })
           }
           return { data: out, error: null }
         } catch (err) {
@@ -1093,8 +1167,30 @@ test('Regression R7: Upstash Redis Distributed Lock/Idempotency + Pre-005 PGRST2
         return { ok: true, status: 200, async json() { return { result: 'OK' } } }
       }
       if (op === 'EVAL') {
-        const key = cmd[3], expected = cmd[4]
-        if (redisStore.get(key) === expected) { redisStore.delete(key); return { ok: true, status: 200, async json() { return { result: 1 } } } }
+        const script = String(cmd[1] || '')
+        const numKeys = Number(cmd[2] || 1)
+        const keys = cmd.slice(3, 3 + numKeys)
+        const args = cmd.slice(3 + numKeys)
+        if (script.includes('incr')) {
+          // acquireLua: KEYS=[lockKey, fenceKey], ARGV=[ownerId, ttl]
+          const [lockKey, fenceKey] = keys
+          const [ownerId] = args
+          if (redisStore.has(lockKey)) return { ok: true, status: 200, async json() { return { result: 0 } } }
+          const nextTok = Number(redisStore.get(fenceKey) || 0) + 1
+          redisStore.set(fenceKey, String(nextTok))
+          redisStore.set(lockKey, `${ownerId}:${nextTok}`)
+          return { ok: true, status: 200, async json() { return { result: nextTok } } }
+        }
+        if (script.includes('expire')) {
+          // renewLua: KEYS=[lockKey], ARGV=[ownerVal, ttl]
+          if (redisStore.get(keys[0]) === args[0]) return { ok: true, status: 200, async json() { return { result: 1 } } }
+          return { ok: true, status: 200, async json() { return { result: 0 } } }
+        }
+        // releaseLua: KEYS=[lockKey], ARGV=[ownerVal]
+        if (redisStore.get(keys[0]) === args[0]) {
+          redisStore.delete(keys[0])
+          return { ok: true, status: 200, async json() { return { result: 1 } } }
+        }
         return { ok: true, status: 200, async json() { return { result: 0 } } }
       }
     }
@@ -1151,4 +1247,186 @@ test('Regression R7: Upstash Redis Distributed Lock/Idempotency + Pre-005 PGRST2
     process.env.UPSTASH_REDIS_REST_URL = oldRUrl
     process.env.UPSTASH_REDIS_REST_TOKEN = oldRTok
   }
+})
+
+test('Regression R8: Safe Distributed Lock Renewal & Monotonic Fencing Prevents Stale Commits', async () => {
+  const day = futureDayStr(2)
+
+  // Part A: Postgres RPC monotonic fencing rejects stale worker commit + heartbeat renews active lock
+  const sb = createMockSupabase({ initialRows: [] })
+
+  // A1: Heartbeat renewal keeps short-TTL lock alive (~5s min TTL, renewal at ~1.67s — check direct renewal RPC + fence rejection)
+  const { data: acq1 } = await sb.rpc('chrona_acquire_distributed_lock', {
+    p_lock_key: 'user:u-1',
+    p_owner_id: 'worker-A',
+    p_ttl_seconds: 1,
+  })
+  assert.equal(acq1.acquired, true)
+  const renewed = await sb.rpc('chrona_renew_distributed_lock', {
+    p_lock_key: 'user:u-1',
+    p_owner_id: 'worker-A',
+    p_fence_token: acq1.fence_token,
+    p_ttl_seconds: 10,
+  })
+  assert.equal(renewed.data, true)
+
+  // Force lock expiry and let worker-B acquire newer monotonic fence_token
+  sb.state.locks.get('user:u-1').expiresAt = Date.now() - 10
+  const { data: acq2 } = await sb.rpc('chrona_acquire_distributed_lock', {
+    p_lock_key: 'user:u-1',
+    p_owner_id: 'worker-B',
+    p_ttl_seconds: 30,
+  })
+  assert.equal(acq2.acquired, true)
+  assert.ok(acq2.fence_token > acq1.fence_token)
+
+  // Worker-A tries to renew after being superseded -> rejected!
+  const staleRenew = await sb.rpc('chrona_renew_distributed_lock', {
+    p_lock_key: 'user:u-1',
+    p_owner_id: 'worker-A',
+    p_fence_token: acq1.fence_token,
+    p_ttl_seconds: 30,
+  })
+  assert.equal(staleRenew.data, false)
+
+  // Worker-A tries stale commit using its old fence_token -> rejected cleanly by DB!
+  await assert.rejects(
+    () =>
+      applyScheduleMutationsAtomicJS(sb, 'u-1', {
+        inserts: [
+          { title: 'Stale Commit', task_type: 'task', start_time: isoAt(day, '10:00'), end_time: isoAt(day, '11:00'), duration_minutes: 60 },
+        ],
+        expectedFenceToken: acq1.fence_token,
+      }),
+    /Stale fencing token/i
+  )
+  assert.equal(sb.state.rows.length, 0)
+
+  // Worker-B commits with newer fence_token -> succeeds cleanly!
+  const okCommit = await applyScheduleMutationsAtomicJS(sb, 'u-1', {
+    inserts: [
+      { title: 'Fresh Worker-B Commit', task_type: 'task', start_time: isoAt(day, '10:00'), end_time: isoAt(day, '11:00'), duration_minutes: 60 },
+    ],
+    expectedFenceToken: acq2.fence_token,
+  })
+  assert.equal(okCommit.inserted.length, 1)
+  assert.equal(sb.state.rows[0].title, 'Fresh Worker-B Commit')
+
+  // Part B: Upstash Redis fencing barrier inside withUserLockJS detects lock supersession mid-flight
+  const redisStore = new Map()
+  const originalFetch = globalThis.fetch
+  const oldRUrl = process.env.UPSTASH_REDIS_REST_URL
+  const oldRTok = process.env.UPSTASH_REDIS_REST_TOKEN
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.local'
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'tok-up'
+
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).startsWith('https://mock-upstash.local')) {
+      const cmd = JSON.parse(opts.body)
+      const op = String(cmd[0]).toUpperCase()
+      if (op === 'GET') return { ok: true, status: 200, async json() { return { result: redisStore.get(cmd[1]) ?? null } } }
+      if (op === 'SET') { redisStore.set(cmd[1], cmd[2]); return { ok: true, status: 200, async json() { return { result: 'OK' } } } }
+      if (op === 'EVAL') {
+        const script = String(cmd[1] || '')
+        const numKeys = Number(cmd[2] || 1)
+        const keys = cmd.slice(3, 3 + numKeys)
+        const args = cmd.slice(3 + numKeys)
+        if (script.includes('incr')) {
+          if (redisStore.has(keys[0])) return { ok: true, status: 200, async json() { return { result: 0 } } }
+          const nextTok = Number(redisStore.get(keys[1]) || 0) + 1
+          redisStore.set(keys[1], String(nextTok))
+          redisStore.set(keys[0], `${args[0]}:${nextTok}`)
+          return { ok: true, status: 200, async json() { return { result: nextTok } } }
+        }
+        if (script.includes('expire')) {
+          return { ok: true, status: 200, async json() { return { result: redisStore.get(keys[0]) === args[0] ? 1 : 0 } } }
+        }
+        if (redisStore.get(keys[0]) === args[0]) { redisStore.delete(keys[0]); return { ok: true, status: 200, async json() { return { result: 1 } } } }
+        return { ok: true, status: 200, async json() { return { result: 0 } } }
+      }
+    }
+    return originalFetch(url, opts)
+  }
+
+  try {
+    const sbPre = createMockSupabase({ initialRows: [] })
+    sbPre.rpc = async (name) => ({ data: null, error: { code: 'PGRST202', message: `Could not find the function public.${name} in the schema cache` } })
+
+    await assert.rejects(
+      () =>
+        withUserLockJS(sbPre, 'u-1', null, async (lockCtx) => {
+          assert.equal(lockCtx.backend, 'upstash_redis')
+          // Simulate Redis lock TTL expiring and another instance incrementing chrona:fence:u-1
+          redisStore.set('chrona:fence:u-1', String(lockCtx.fenceToken + 1))
+          return applyScheduleMutationsAtomicJS(sbPre, 'u-1', {
+            inserts: [{ title: 'Stale Upstash Commit', task_type: 'task', start_time: isoAt(day, '14:00'), end_time: isoAt(day, '15:00'), duration_minutes: 60 }],
+          })
+        }),
+      /Stale fencing token/i
+    )
+    assert.equal(sbPre.state.rows.length, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env.UPSTASH_REDIS_REST_URL = oldRUrl
+    process.env.UPSTASH_REDIS_REST_TOKEN = oldRTok
+  }
+})
+
+test('Regression R9: Post-Acquire Idempotency Recheck & Atomic Idempotency Persistence Rollback', async () => {
+  const day = futureDayStr(2)
+  const sb = createMockSupabase({ initialRows: [] })
+
+  // 1) Concurrent race with same idempotencyKey: second caller waits on lock, rechecks idempotency after acquire, replays winner without running fn twice!
+  let executions = 0
+  const reqA = withUserLockJS(sb, 'u-1', 'race-idem-1', async (lockCtx) => {
+    executions++
+    await new Promise((r) => setTimeout(r, 80))
+    return applyScheduleMutationsAtomicJS(sb, 'u-1', {
+      inserts: [{ title: 'Single Winner Task', task_type: 'study', start_time: isoAt(day, '09:00'), end_time: isoAt(day, '10:00'), duration_minutes: 60 }],
+      expectedFenceToken: lockCtx.fenceToken,
+      idempotencyKey: 'race-idem-1',
+    })
+  })
+  const reqB = withUserLockJS(sb, 'u-1', 'race-idem-1', async () => {
+    executions++
+    throw new Error('Should NOT execute fn after rechecking idempotency inside acquired lock!')
+  })
+
+  const [outA, outB] = await Promise.all([reqA, reqB])
+  assert.equal(executions, 1)
+  assert.equal(outA.inserted.length, 1)
+  assert.equal(outB.inserted.length, 1)
+  assert.equal(sb.state.rows.length, 1)
+
+  // 2) Failed transaction must rollback BOTH row mutations AND schedule_idempotency atomically!
+  await assert.rejects(
+    () =>
+      withUserLockJS(sb, 'u-1', 'atomic-rollback-idem', async (lockCtx) =>
+        applyScheduleMutationsAtomicJS(sb, 'u-1', {
+          inserts: [
+            { title: 'Good Half', task_type: 'task', start_time: isoAt(day, '11:00'), end_time: isoAt(day, '12:00'), duration_minutes: 60 },
+            // Invalid zero-duration end <= start triggers transaction abort
+            { title: 'Bad Half', task_type: 'task', start_time: isoAt(day, '14:00'), end_time: isoAt(day, '13:00'), duration_minutes: 60 },
+          ],
+          expectedFenceToken: lockCtx.fenceToken,
+          idempotencyKey: 'atomic-rollback-idem',
+        })
+      ),
+    /Constraint no_zero_duration/i
+  )
+  // Row didn't persist AND idempotency key wasn't saved for failed tx!
+  assert.equal(sb.state.rows.length, 1)
+  assert.equal(sb.state.idempotency.has('u-1:atomic-rollback-idem'), false)
+
+  // Retry with the same key now runs and succeeds cleanly!
+  const retryOk = await withUserLockJS(sb, 'u-1', 'atomic-rollback-idem', async (lockCtx) =>
+    applyScheduleMutationsAtomicJS(sb, 'u-1', {
+      inserts: [{ title: 'Retried Clean Task', task_type: 'task', start_time: isoAt(day, '11:00'), end_time: isoAt(day, '12:00'), duration_minutes: 60 }],
+      expectedFenceToken: lockCtx.fenceToken,
+      idempotencyKey: 'atomic-rollback-idem',
+    })
+  )
+  assert.equal(retryOk.inserted.length, 1)
+  assert.equal(sb.state.rows.length, 2)
+  assert.equal(sb.state.idempotency.has('u-1:atomic-rollback-idem'), true)
 })

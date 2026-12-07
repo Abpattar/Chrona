@@ -1835,7 +1835,7 @@ export async function processScheduleChatTurnJS(
   userId,
   { message, history = [], tzCtx, idempotencyKey = null, source = 'chat' }
 ) {
-  return withUserLockJS(supabase, userId, idempotencyKey, async () => {
+  return withUserLockJS(supabase, userId, idempotencyKey, async (lockCtx) => {
     const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
     const promptItems = deduplicateScheduleItems(rawItems, tzCtx.offsetMinutes)
     const userPrefs = supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {}
@@ -2002,6 +2002,8 @@ export async function processScheduleChatTurnJS(
         updates: finalUpdates,
         deletes: stagedOps.deleteIds,
         lockKey: `user:${userId}`,
+        idempotencyKey,
+        expectedFenceToken: lockCtx?.fenceToken ?? null,
       })
       const scheduledSlice = mut.inserted.slice(0, stagedAdd.placedCount)
       const extraSlice = mut.inserted.slice(stagedAdd.placedCount)
