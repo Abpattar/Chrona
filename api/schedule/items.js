@@ -10,6 +10,10 @@ import {
   withUserLockJS,
   isFixedCommitmentJS,
   fetchRawActiveScheduleItems,
+  fetchRecurrenceSeriesJS,
+  mergeProjectedOccurrences,
+  addDaysYmd,
+  isoToLocalYmd,
 } from '../_lib/chrona.js'
 
 export default async function handler(req, res) {
@@ -47,11 +51,20 @@ export default async function handler(req, res) {
       splittable: body.splittable,
       depends_on: body.depends_on,
       preferred_period: body.preferred_period,
+      recurrence: body.recurrence,
+      recurrence_text: body.recurrence_text,
+      recurrence_rule: body.recurrence_rule,
+      recurrence_days: body.recurrence_days,
+      recurrence_interval: body.recurrence_interval,
+      recurrence_end_date: body.recurrence_end_date,
+      max_occurrences: body.max_occurrences,
       completion_note: body.completion_note || null,
     }
 
     const result = await withUserLockJS(supabase, userId, idempotencyKey, async () => {
-      const saveRes = await saveExtractedTasks(supabase, userId, [manualTask], tzCtx)
+      const saveRes = await saveExtractedTasks(supabase, userId, [manualTask], tzCtx, {
+        rawMessage: body.recurrence_text || body.raw_message || '',
+      })
       if (saveRes.saved.length === 0 && saveRes.unschedulable.length > 0) {
         return {
           status: 200,
@@ -86,6 +99,7 @@ export default async function handler(req, res) {
           saved: saveRes.saved,
           moved: saveRes.moved,
           unschedulable: saveRes.unschedulable,
+          series_created: saveRes.series_created || [],
           fixed_conflicts: cronosRepair?.fixed_conflicts || saveRes.fixedConflicts,
           cronos_repair: cronosRepair,
           validation: cronosRepair?.validation || saveRes.validation,
@@ -96,10 +110,24 @@ export default async function handler(req, res) {
   }
 
   let items = []
+  let seriesList = []
+  let rangeStartStr = tzCtx.localDateStr
+  let rangeEndStr = addDaysYmd(tzCtx.localDateStr, 60)
+  try {
+    const u = new URL(req.url || '/', 'http://localhost')
+    const qStart = req.query?.start || u.searchParams.get('start')
+    const qEnd = req.query?.end || u.searchParams.get('end')
+    if (qStart) rangeStartStr = isoToLocalYmd(qStart, tzCtx.offsetMinutes) || String(qStart).slice(0, 10)
+    if (qEnd) rangeEndStr = isoToLocalYmd(qEnd, tzCtx.offsetMinutes) || String(qEnd).slice(0, 10)
+  } catch {}
 
   if (supabase) {
     try {
-      const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
+      const [rawItems, fetchedSeries] = await Promise.all([
+        fetchRawActiveScheduleItems(supabase, userId),
+        fetchRecurrenceSeriesJS(supabase, userId).catch(() => []),
+      ])
+      seriesList = fetchedSeries || []
       if (rawItems.length > 0) {
         items = rawItems
       } else {
@@ -128,10 +156,17 @@ export default async function handler(req, res) {
     }
   }
 
-  items = deduplicateScheduleItems(items, tzCtx.offsetMinutes)
+  items = mergeProjectedOccurrences({
+    materializedItems: deduplicateScheduleItems(items, tzCtx.offsetMinutes),
+    seriesList,
+    rangeStartDateStr: rangeStartStr,
+    rangeEndDateStr: rangeEndStr,
+    tzCtx,
+  })
 
   return res.status(200).json({
     success: true,
     items,
+    recurrence_series: seriesList,
   })
 }

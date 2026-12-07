@@ -616,7 +616,7 @@ export function scheduleBatchEDFJS({
   const allFixed = [...fixedItems, ...incomingFixed]
   const allFixedConflicts = detectFixedConflictsJS(allFixed)
 
-  // Determineearliest date to build working windows
+  // Determine earliest date to build working windows; extend with any long-term dates (> horizonDays ahead)
   let startDateStr = tzCtx?.localDateStr || localDateStrFromMs(nowMs, tzCtx?.offsetMinutes || 330)
   const workingWindows = buildWorkingWindowsJS({
     startDateStr,
@@ -627,6 +627,30 @@ export function scheduleBatchEDFJS({
     tzCtx,
     minStartMs: minStartMs ?? (nowMs + 5 * 60000),
   })
+  const offsetMinVal = tzCtx?.offsetMinutes ?? 330
+  const horizonDatesSeen = new Set(workingWindows.map((w) => w.dayStr))
+  for (const t of incomingTasks || []) {
+    for (const dtVal of [t?.start_time, t?.fixed_start, t?.deadline]) {
+      const msVal = parseIsoMs(dtVal)
+      if (Number.isNaN(msVal)) continue
+      const dStr = localDateStrFromMs(msVal, offsetMinVal)
+      if (dStr && !horizonDatesSeen.has(dStr) && dStr >= startDateStr) {
+        horizonDatesSeen.add(dStr)
+        workingWindows.push(
+          ...buildWorkingWindowsJS({
+            startDateStr: dStr,
+            horizonDays: 1,
+            wakeTime,
+            sleepTime,
+            unavailableWindows,
+            tzCtx,
+            minStartMs: minStartMs ?? (nowMs + 5 * 60000),
+          })
+        )
+      }
+    }
+  }
+  workingWindows.sort((a, b) => a.start - b.start)
   const horizonEndMs = workingWindows.length > 0 ? workingWindows[workingWindows.length - 1].end : nowMs + horizonDays * 86400000
 
   const orderedFlex = buildEffectiveTasksWithDependencies(incomingFlex, horizonEndMs, nowMs)
@@ -1252,6 +1276,9 @@ export function runCronosAdaptiveRepairJS({
         preferred_period: task.preferred_period || null,
         split_group_id: task.split_group_id || null,
         parent_task_id: task.parent_task_id || null,
+        series_id: task.series_id || null,
+        occurrence_date: task.occurrence_date || null,
+        is_exception: Boolean(task.series_id || task.is_exception),
         old_display: oldDisp,
         new_display: `${newDisp}${dayTag}`,
         priority: prio,
@@ -1366,6 +1393,9 @@ export function runCronosAdaptiveRepairJS({
         preferred_period: task.preferred_period || null,
         split_group_id: task.split_group_id || null,
         parent_task_id: task.parent_task_id || null,
+        series_id: task.series_id || null,
+        occurrence_date: task.occurrence_date || null,
+        is_exception: Boolean(task.series_id || task.is_exception),
         old_display: oldDisp,
         new_display: 'Unschedulable (recoverable)',
         priority: prio,
@@ -1872,6 +1902,9 @@ export const SAFE_DB_SCHEDULE_COLUMNS = [
   'preferred_period',
   'split_group_id',
   'parent_task_id',
+  'series_id',
+  'occurrence_date',
+  'is_exception',
 ]
 
 export function toDbSchedulePatch(patch = {}) {
@@ -1907,6 +1940,9 @@ export function toDbScheduleRow(item = {}, userId = null) {
     preferred_period: item.preferred_period || null,
     split_group_id: item.split_group_id || null,
     parent_task_id: item.parent_task_id || null,
+    ...(item.series_id ? { series_id: item.series_id } : {}),
+    ...(item.occurrence_date ? { occurrence_date: item.occurrence_date } : {}),
+    ...(item.is_exception !== undefined ? { is_exception: Boolean(item.is_exception) } : {}),
   })
   if (userId) row.user_id = userId
   return row
@@ -1936,6 +1972,9 @@ const EXTENDED_META_KEYS = [
   'preferred_period',
   'split_group_id',
   'parent_task_id',
+  'series_id',
+  'occurrence_date',
+  'is_exception',
 ]
 
 function extractExtendedMeta(obj = {}) {
@@ -2182,9 +2221,53 @@ export async function applyScheduleMutationsAtomicJS(
     )
   }
 
+  const insertedRows = Array.isArray(data?.inserted) ? data.inserted : []
+  const updatedRows = Array.isArray(data?.updated) ? data.updated : []
+
+  // Bridge recurrence metadata seamlessly if DB runs v5.0 RPC (before SQL 006 columns are applied)
+  const needsRecurrenceMetaBridge =
+    (cleanInserts.some((r) => r.series_id || r.occurrence_date) &&
+      insertedRows.some((r) => r.series_id === undefined)) ||
+    (cleanUpdates.some((u) => u.patch?.series_id || u.patch?.occurrence_date || u.patch?.is_exception !== undefined) &&
+      updatedRows.some((r) => r.series_id === undefined))
+
+  if (needsRecurrenceMetaBridge) {
+    try {
+      const { data: uData } = await supabase.auth.admin.getUserById(userId)
+      const userMeta = uData?.user?.user_metadata || {}
+      const nextSchedMeta = { ...(userMeta.task_sched_meta || {}) }
+      for (let i = 0; i < insertedRows.length; i++) {
+        const src = cleanInserts[i]
+        const row = insertedRows[i]
+        if (row?.id && src && (src.series_id || src.occurrence_date || src.is_exception !== undefined)) {
+          const patchMeta = {
+            ...(src.series_id ? { series_id: src.series_id } : {}),
+            ...(src.occurrence_date ? { occurrence_date: src.occurrence_date } : {}),
+            ...(src.is_exception !== undefined ? { is_exception: Boolean(src.is_exception) } : {}),
+          }
+          nextSchedMeta[row.id] = { ...(nextSchedMeta[row.id] || {}), ...patchMeta }
+          insertedRows[i] = { ...row, ...patchMeta }
+        }
+      }
+      for (const u of cleanUpdates) {
+        if (u?.id && u.patch && (u.patch.series_id || u.patch.occurrence_date || u.patch.is_exception !== undefined)) {
+          const patchMeta = {
+            ...(u.patch.series_id ? { series_id: u.patch.series_id } : {}),
+            ...(u.patch.occurrence_date ? { occurrence_date: u.patch.occurrence_date } : {}),
+            ...(u.patch.is_exception !== undefined ? { is_exception: Boolean(u.patch.is_exception) } : {}),
+          }
+          nextSchedMeta[u.id] = { ...(nextSchedMeta[u.id] || {}), ...patchMeta }
+          const idx = updatedRows.findIndex((r) => r.id === u.id)
+          if (idx >= 0) updatedRows[idx] = { ...updatedRows[idx], ...patchMeta }
+        }
+      }
+      await supabase.auth.admin.updateUserById(userId, { user_metadata: { ...userMeta, task_sched_meta: nextSchedMeta } }).catch(() => {})
+    } catch {}
+  }
+
   return {
-    inserted: Array.isArray(data?.inserted) ? data.inserted : [],
-    updated: Array.isArray(data?.updated) ? data.updated : [],
+    inserted: insertedRows,
+    updated: updatedRows,
     deleted_ids: Array.isArray(data?.deleted_ids) ? data.deleted_ids : cleanDeletes,
     deletedCount: Number(data?.deletedCount ?? cleanDeletes.length),
     transaction: data?.transaction || 'postgres_rpc',

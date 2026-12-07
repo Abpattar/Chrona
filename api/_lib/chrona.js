@@ -15,6 +15,25 @@ import {
   findBestWindowForDuration,
   localDateStrFromMs,
 } from './scheduler.js'
+import {
+  parseRecurrenceRuleFromNL,
+  detectRecurrenceScope,
+  parseVacationRange,
+  expandSeriesOccurrences,
+  buildSeriesMaterializedInserts,
+  mergeProjectedOccurrences,
+  detectLongTermRecurrenceConflicts,
+  fetchRecurrenceSeriesJS,
+  upsertRecurrenceSeriesJS,
+  deleteAllRecurrenceSeriesJS,
+  recordSeriesOccurrenceExceptionJS,
+  matchRecurrenceSeries,
+  buildScopedSeriesPlan,
+  formatRecurrenceSummary,
+  newSeriesId,
+  addDaysYmd,
+  isoToLocalYmd,
+} from './recurrence.js'
 
 export {
   isFixedCommitmentJS,
@@ -27,6 +46,23 @@ export {
   applyScheduleMutationsAtomicJS,
   toDbScheduleRow,
   toDbSchedulePatch,
+  parseRecurrenceRuleFromNL,
+  detectRecurrenceScope,
+  parseVacationRange,
+  expandSeriesOccurrences,
+  buildSeriesMaterializedInserts,
+  mergeProjectedOccurrences,
+  detectLongTermRecurrenceConflicts,
+  fetchRecurrenceSeriesJS,
+  upsertRecurrenceSeriesJS,
+  deleteAllRecurrenceSeriesJS,
+  recordSeriesOccurrenceExceptionJS,
+  matchRecurrenceSeries,
+  buildScopedSeriesPlan,
+  formatRecurrenceSummary,
+  newSeriesId,
+  addDaysYmd,
+  isoToLocalYmd,
 }
 
 export const DEFAULT_USER_ID = '00000000-0000-0000-0000-000000000001'
@@ -189,12 +225,19 @@ export async function callGemini({ parts, jsonMode = false, perModelTimeoutMs = 
           },
         })
 
-        const result = await Promise.race([
-          model.generateContent(parts),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error(`${modelName} timeout`)), perModelTimeoutMs)
-          ),
-        ])
+        let tid
+        let result
+        try {
+          result = await Promise.race([
+            model.generateContent(parts),
+            new Promise((_, reject) => {
+              tid = setTimeout(() => reject(new Error(`${modelName} timeout`)), perModelTimeoutMs)
+              if (typeof tid.unref === 'function') tid.unref()
+            }),
+          ])
+        } finally {
+          clearTimeout(tid)
+        }
 
         const text = result?.response?.text?.() || ''
         if (!text.trim()) {
@@ -303,11 +346,22 @@ function formatItemForPrompt(item, tzCtx) {
   return `- id="${item.id}" | title="${item.title}" | type=${item.task_type || 'task'} | status=${item.status || 'scheduled'} | when=${when} | duration=${item.duration_minutes || 60}m | movability=${item.movability || 'fluid'}`
 }
 
-export function buildChatAgentPrompt(tzCtx, existingItems = [], userMessage = '', history = []) {
+export function buildChatAgentPrompt(tzCtx, existingItems = [], userMessage = '', history = [], seriesList = []) {
   const scheduleLines =
     existingItems.length > 0
       ? existingItems.map((it) => formatItemForPrompt(it, tzCtx)).join('\n')
       : '(Schedule is currently empty)'
+
+  const seriesLines =
+    Array.isArray(seriesList) && seriesList.length > 0
+      ? seriesList
+          .filter((s) => s && s.status !== 'cancelled')
+          .map(
+            (s) =>
+              `- series_id="${s.id}" | title="${s.title}" | cadence="${formatRecurrenceSummary(s)}" | time=${s.local_start_time || 'flexible'} | dur=${s.duration_minutes}m | start=${s.start_date} | end=${s.end_date || 'indefinite'} | movability=${s.movability || (s.flexibility === false ? 'immovable' : 'fluid')}`
+          )
+          .join('\n')
+      : '(No active recurring series)'
 
   const historyLines =
     Array.isArray(history) && history.length > 0
@@ -317,34 +371,49 @@ export function buildChatAgentPrompt(tzCtx, existingItems = [], userMessage = ''
           .join('\n')
       : ''
 
-  return `You are Chrona, an intelligent AI time-management copilot with FULL control over the user's schedule.
+  return `You are Chrona, an intelligent AI time-management copilot with FULL control over the user's schedule and recurring routines.
 
 Current user local date & time: ${tzCtx.nowDisplay} (Timezone: ${tzCtx.tzName}, offset ${tzCtx.offsetStr})
 
 CURRENT SCHEDULE ITEMS IN DATABASE:
 ${scheduleLines}
 
+ACTIVE RECURRING SERIES RULES:
+${seriesLines}
+
 ${historyLines ? `RECENT CONVERSATION:\n${historyLines}\n` : ''}USER MESSAGE:
 ${userMessage}
 
-You can perform ANY schedule management request:
-1. ADD new task(s)/event(s) -> put them in "tasks".
-2. CANCEL + RESCHEDULE / MOVE / MODIFY an existing item (e.g. "My exam got cancelled on 28 Nov, now it is on 1 Dec", "Move my meeting to 6pm", "Rename X to Y") -> put a "reschedule" or "update" operation in "operations" targeting that item's "target_id" (and KEEP its original title like "Maths Exam" and original time-of-day/duration unless the user changed them). DO NOT also put it in "tasks"!
-3. CANCEL / DELETE / REMOVE specific item(s) (e.g. "Cancel my exam on Nov 28", "Remove all meetings tomorrow") -> put "cancel" operations in "operations" (use "target_id" for a single item, or "match_title" / "match_date" for matching items).
-4. CLEAR A DATE / WEEK / MONTH / ENTIRE SCHEDULE (e.g. "Clear all schedule this month", "Delete everything in December", "Clear today's schedule", "Clear all tasks") -> put "clear_range" (with "range_start" and "range_end" ISO datetimes with offset ${tzCtx.offsetStr}) or "clear_all" in "operations".
-5. MARK COMPLETE -> put "complete" operation in "operations".
-6. ANSWER QUESTIONS (e.g. "What do I have this week?", "Am I free Friday?") -> leave "operations": [] and "tasks": [] and answer accurately from CURRENT SCHEDULE ITEMS above.
+You can perform ANY schedule or recurring routine request:
+1. ADD new one-off OR recurring task(s)/commitment(s) -> put them in "tasks". For recurring routines (daily, weekdays, Mon/Wed/Fri, alternate days, weekly, monthly, custom intervals, finite like "for 3 months" / "for 10 sessions", or indefinite), set "recurrence" / "recurrence_rule" (and keep "start_time"/"end_time" on the first date if clock time was stated). NEVER unroll dozens of dates into "tasks" manually — put ONE entry with its recurrence rule!
+2. MODIFY / RESCHEDULE / SKIP / CANCEL recurring or one-off commitments -> put operation in "operations":
+   - If targeting a recurring series, set "target_series_id", "match_title", and "scope":
+     * "this_only": temporary disruption, today only, or skipping one session (default unless permanent routine change is explicitly asked!).
+     * "this_and_future": changing routine from a given date onward ("from Monday onwards", "starting next week"). Set "effective_date": "YYYY-MM-DD".
+     * "entire_series": permanent routine change or cancelling entire series ("permanently move gym to 7pm", "cancel entire daily course").
+   - For vacations / breaks ("on vacation Dec 20 to Dec 28", "pause routines next week") -> emit "op": "vacation", "vacation_start": "YYYY-MM-DD", "vacation_end": "YYYY-MM-DD".
+   - For missed sessions -> emit "op": "missed", "target_series_id" / "target_id", "effective_date": "YYYY-MM-DD".
+3. CLEAR A DATE / WEEK / MONTH / ENTIRE SCHEDULE -> put "clear_range" (with "range_start" and "range_end" ISO datetimes with offset ${tzCtx.offsetStr}) or "clear_all" in "operations".
+4. MARK COMPLETE -> put "complete" operation in "operations".
+5. ANSWER QUESTIONS -> leave "operations": [] and "tasks": [] and answer accurately from CURRENT SCHEDULE ITEMS & ACTIVE RECURRING SERIES above.
 
 Return ONLY valid JSON with this exact structure:
 {
   "message": "Clear, concise reply confirming exact actions taken or answering the user's question.",
   "operations": [
     {
-      "op": "reschedule|update|cancel|delete|complete|delay|clear_range|clear_all",
+      "op": "reschedule|update|cancel|delete|complete|delay|skip|missed|vacation|clear_range|clear_all",
       "target_id": "exact UUID from CURRENT SCHEDULE ITEMS if targeting a specific item, else null",
-      "match_title": "optional title/keyword to match when target_id is null (e.g. 'exam' or 'meeting')",
-      "match_date": "optional YYYY-MM-DD local date to match old item(s) (e.g. '2026-11-28')",
+      "target_series_id": "exact UUID from ACTIVE RECURRING SERIES RULES if targeting a series, else null",
+      "scope": "this_only|this_and_future|entire_series|null",
+      "effective_date": "optional YYYY-MM-DD date",
+      "match_title": "optional title/keyword to match when target_id is null",
+      "match_date": "optional YYYY-MM-DD local date",
       "all_matching": false,
+      "vacation_start": "optional YYYY-MM-DD",
+      "vacation_end": "optional YYYY-MM-DD",
+      "vacation_reason": "optional string",
+      "new_recurrence": "optional new cadence if changing routine pattern (e.g. 'daily', 'weekdays')",
       "range_start": "ISO datetime with offset ${tzCtx.offsetStr} (for clear_range only, else null)",
       "range_end": "ISO datetime with offset ${tzCtx.offsetStr} (for clear_range only, else null)",
       "updates": {
@@ -357,17 +426,17 @@ Return ONLY valid JSON with this exact structure:
         "duration_minutes": 60,
         "priority": 2,
         "movability": "immovable|negotiable|fluid",
-        "completion_note": "optional note (e.g. 'Rescheduled from Nov 28')"
+        "completion_note": "optional note"
       }
     }
   ],
   "tasks": [
     {
-      "title": "ONLY brand-new tasks to add (never duplicate items already moved/updated in operations!)",
+      "title": "ONLY brand-new tasks or recurring commitments to add",
       "category": "exam|quiz|assignment|class|meeting|study|workout|family|social|appointment|personal|reminder|project|other",
       "task_type": "exam|quiz|assignment|class|meeting|study|workout|family|social|appointment|task",
       "venue": "string or null",
-      "start_time": "ISO 8601 datetime with offset ${tzCtx.offsetStr} or null if flexible",
+      "start_time": "ISO 8601 datetime with offset ${tzCtx.offsetStr} (first occurrence) or null if flexible",
       "end_time": "ISO 8601 datetime with offset ${tzCtx.offsetStr} or null",
       "deadline": "ISO 8601 datetime with offset ${tzCtx.offsetStr} or null",
       "duration_minutes": 60,
@@ -376,6 +445,18 @@ Return ONLY valid JSON with this exact structure:
       "splittable": true,
       "depends_on": ["optional prerequisite task title or id"],
       "preferred_period": "morning|afternoon|evening|null",
+      "recurrence": "none|daily|weekdays|selected_days|alternate_days|weekly|monthly|custom",
+      "recurrence_text": "exact phrase if recurring (e.g. 'daily for 3 months', 'every alternate day 5-6pm', 'weekdays 9am-4pm')",
+      "recurrence_rule": {
+        "frequency": "daily|weekdays|selected_days|alternate_days|weekly|monthly|custom",
+        "interval_value": 1,
+        "interval_unit": "day|week|month",
+        "by_days": [1, 3, 5],
+        "by_month_day": null,
+        "start_date": "YYYY-MM-DD",
+        "end_date": "YYYY-MM-DD or null if indefinite",
+        "max_occurrences": null
+      },
       "transition_reason": "short buffer note or null"
     }
   ],
@@ -383,11 +464,10 @@ Return ONLY valid JSON with this exact structure:
 }
 
 Critical Rules:
-- MULTI-TASK EXTRACTION: If the user mentions MULTIPLE tasks, errands, assignments, or commitments in one message (e.g. "Tomorrow I have an assignment, need to buy groceries, prepare for my lab exam and go to the gym"), extract EVERY SINGLE ONE as a separate object inside "tasks"! Never merge multiple tasks into one. Set start_time to null if no exact clock time was stated so Chrona places them into separate open slots.
-- CONSTRAINTS & DEPENDENCIES: Extract explicit deadlines into "deadline", set "depends_on" when one task must finish before another (e.g. "finish outline before writing report"), and set "splittable": false only when a task explicitly cannot be split (e.g. "uninterrupted", "in one sitting", exams, meetings, gym workouts). Never invent or alter user-stated deadlines.
-- If user says "X on <old date> was cancelled/moved and is now on <new date>", ALWAYS emit ONE "reschedule" operation on X's target_id moving it to <new date> (preserving X's original title, duration, and time-of-day if user didn't specify a new time), OR if it's a different new event, emit "cancel" on the old item AND put the new item in "tasks". NEVER leave the cancelled old event behind!
-- Always use timezone offset ${tzCtx.offsetStr} on all ISO datetimes.
-- For "this month" when today is ${tzCtx.localDateStr}, range_start is "${tzCtx.localDateStr.slice(0, 7)}-01T00:00:00${tzCtx.offsetStr}" and range_end is the last day of that month at "23:59:59${tzCtx.offsetStr}".`
+- RECURRING TASKS: NEVER expand recurring tasks into dozens of individual entries in "tasks"; emit ONE task entry with "recurrence" / "recurrence_rule" (0=Sun, 1=Mon..6=Sat for by_days). Fixed classes/timetables use "movability": "immovable"; flexible study/workouts use "fluid" or "negotiable".
+- MULTI-TASK EXTRACTION: Extract EVERY separate one-off or recurring commitment separately inside "tasks".
+- CONSTRAINTS & DEPENDENCIES: Extract explicit deadlines into "deadline", set "depends_on" when ordered, and set "splittable": false only when uninterrupted/in one sitting.
+- Always use timezone offset ${tzCtx.offsetStr} on all ISO datetimes.`
 }
 
 function itemLocalDate(item, offsetMinutes) {
@@ -932,6 +1012,10 @@ export function enrichScheduleItem(row) {
     preferred_period: row.preferred_period || null,
     split_group_id: row.split_group_id || null,
     parent_task_id: row.parent_task_id || null,
+    series_id: row.series_id || null,
+    occurrence_date: row.occurrence_date || null,
+    is_exception: Boolean(row.is_exception),
+    is_recurring: Boolean(row.series_id || row.is_recurring),
     movability: row.movability || (row.flexibility === false ? 'immovable' : 'fluid'),
   }
   enriched.action_links = row.action_links || getTaskActionLinks(enriched)
@@ -962,8 +1046,17 @@ function coreTitleTokens(title) {
   return [...new Set(filtered.length > 0 ? filtered : rawTokens)]
 }
 
-function isDuplicateCandidate(existing, candidateTitle, candidateStartIso, hasExplicitStart = true, offsetMinutes = 330) {
+function isDuplicateCandidate(existing, candidateTitle, candidateStartIso, hasExplicitStart = true, offsetMinutes = 330, candidateMeta = null) {
   if (!existing || existing.status === 'cancelled') return false
+  // Separate occurrences of a recurring series on different dates are distinct commitments, never duplicates
+  const cSid = candidateMeta?.series_id || null
+  const cOcc = candidateMeta?.occurrence_date || (candidateStartIso ? isoToLocalYmd(candidateStartIso, offsetMinutes) : null)
+  if ((existing.series_id || cSid) && existing.occurrence_date && cOcc) {
+    if (existing.series_id && cSid && existing.series_id === cSid) {
+      return existing.occurrence_date === cOcc
+    }
+    if (existing.occurrence_date !== cOcc) return false
+  }
   const normA = normalizeRawTitle(existing.title)
   const normB = normalizeRawTitle(candidateTitle)
   if (!normA || !normB) return false
@@ -990,7 +1083,7 @@ function isDuplicateCandidate(existing, candidateTitle, candidateStartIso, hasEx
   }
 
   if (normA === normB) {
-    if (!hasExplicitStart || sameTime || sameDay || diffMin <= 24 * 60) {
+    if (!hasExplicitStart || sameTime || sameDay || diffMin < 12 * 60) {
       return true
     }
   }
@@ -1012,7 +1105,7 @@ export function deduplicateScheduleItems(items, offsetMinutes = 330) {
   for (const item of ordered) {
     if (!item?.title || item.status === 'cancelled') continue
     const dup = kept.find((k) =>
-      isDuplicateCandidate(k, item.title, item.start_time, !!item.start_time, offsetMinutes)
+      isDuplicateCandidate(k, item.title, item.start_time, !!item.start_time, offsetMinutes, item)
     )
     if (!dup) kept.push(item)
   }
@@ -1198,6 +1291,91 @@ export function stageExtractedTasksJS({ existingItems = [], tasks = [], userPref
   }
 }
 
+export async function prepareTasksAndSeries({
+  tasks = [],
+  rawMessage = '',
+  existingItems = [],
+  seriesList = [],
+  userPrefs = {},
+  tzCtx,
+  userId = null,
+  windowDays = 14,
+}) {
+  const oneOffTasks = []
+  const newSeriesList = []
+  const materializedInserts = []
+  const seriesSkipped = []
+  let runningItems = [...(existingItems || [])]
+
+  for (const t of tasks || []) {
+    if (!t || !t.title) continue
+    const rule = parseRecurrenceRuleFromNL(rawMessage, t, tzCtx)
+    if (rule) {
+      // Avoid creating duplicate active series with identical title + cadence + local time
+      const dupSeries = (seriesList || []).find(
+        (s) =>
+          s &&
+          s.status === 'active' &&
+          s.title.trim().toLowerCase() === rule.title.trim().toLowerCase() &&
+          s.frequency === rule.frequency &&
+          (s.local_start_time || null) === (rule.local_start_time || null)
+      )
+      if (dupSeries) {
+        const matDup = buildSeriesMaterializedInserts(dupSeries, runningItems, userPrefs, tzCtx, { windowDays, userId })
+        materializedInserts.push(...matDup.inserts)
+        runningItems = [...runningItems, ...matDup.inserts]
+        continue
+      }
+      const seriesObj = { ...rule, id: t.series_id || newSeriesId() }
+      newSeriesList.push(seriesObj)
+      const mat = buildSeriesMaterializedInserts(seriesObj, runningItems, userPrefs, tzCtx, { windowDays, userId })
+      materializedInserts.push(...mat.inserts)
+      seriesSkipped.push(...mat.skipped)
+      runningItems = [...runningItems, ...mat.inserts]
+    } else {
+      oneOffTasks.push(t)
+    }
+  }
+
+  const stagedOneOff = stageExtractedTasksJS({
+    existingItems: runningItems,
+    tasks: oneOffTasks,
+    userPrefs,
+    tzCtx,
+    horizonDays: windowDays,
+  })
+
+  const longTermConflicts = detectLongTermRecurrenceConflicts({
+    candidateItems: stagedOneOff.dbInserts,
+    candidateSeries: newSeriesList,
+    existingSeriesList: [...(seriesList || []), ...newSeriesList],
+    tzCtx,
+    checkHorizonDays: 365,
+  })
+
+  const combinedDbInserts = [
+    ...materializedInserts.map((r) => toDbScheduleRow(r, userId)),
+    ...stagedOneOff.dbInserts,
+  ]
+  const workingAfterAdd = [
+    ...existingItems,
+    ...materializedInserts.map((r, i) => enrichScheduleItem({ ...r, id: `staged-rec-${i}`, is_recurring: true })),
+    ...stagedOneOff.workingAfterAdd.slice(runningItems.length),
+  ]
+
+  return {
+    newSeriesList,
+    materializedInserts,
+    seriesSkipped,
+    stagedOneOff,
+    longTermConflicts,
+    combinedDbInserts,
+    combinedDbUpdates: stagedOneOff.dbUpdates,
+    placedCount: materializedInserts.length + (stagedOneOff.placedCount || 0),
+    workingAfterAdd,
+  }
+}
+
 export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options = {}) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return {
@@ -1207,6 +1385,7 @@ export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options
       repeated: [],
       unschedulable: [],
       fixedConflicts: [],
+      series_created: [],
       validation: { valid: true, flex_valid: true, errors: [], fixed_conflicts: [] },
     }
   }
@@ -1214,58 +1393,66 @@ export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options
   let existing = Array.isArray(options.existingItems) ? [...options.existingItems] : []
   if (supabase && !options.existingItems) {
     try {
-      const { data } = await supabase
-        .from('schedule_items')
-        .select('*')
-        .eq('user_id', userId)
-        .neq('status', 'cancelled')
-      if (Array.isArray(data)) existing = data
+      existing = await fetchRawActiveScheduleItems(supabase, userId)
     } catch (err) {
       console.warn('Could not read existing schedule_items:', err.message)
     }
   }
 
+  const seriesList = supabase ? await fetchRecurrenceSeriesJS(supabase, userId).catch(() => []) : []
   const userPrefs = options.userPrefs || (supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {})
-  const staged = stageExtractedTasksJS({
-    existingItems: existing,
+
+  const prep = await prepareTasksAndSeries({
     tasks,
+    rawMessage: options.rawMessage || '',
+    existingItems: existing,
+    seriesList,
     userPrefs,
     tzCtx,
-    horizonDays: options.horizonDays || 14,
-    minStartMs: options.minStartMs ?? null,
+    userId,
+    windowDays: options.horizonDays || 14,
   })
 
-  if (staged.dbInserts.length === 0 && staged.dbUpdates.length === 0) {
+  if (prep.newSeriesList.length > 0 && supabase) {
+    for (const s of prep.newSeriesList) {
+      await upsertRecurrenceSeriesJS(supabase, userId, s)
+    }
+  }
+
+  if (prep.combinedDbInserts.length === 0 && prep.combinedDbUpdates.length === 0) {
     return {
       saved: [],
       unschedulable_saved: [],
       moved: [],
-      repeated: staged.repeated,
-      unschedulable: staged.unschedulable,
-      fixedConflicts: staged.fixedConflicts,
-      validation: staged.validation,
+      repeated: prep.stagedOneOff.repeated,
+      unschedulable: prep.stagedOneOff.unschedulable,
+      fixedConflicts: [...prep.stagedOneOff.fixedConflicts, ...prep.longTermConflicts],
+      series_created: prep.newSeriesList,
+      validation: prep.stagedOneOff.validation,
     }
   }
 
   const mutationRes = await applyScheduleMutationsAtomicJS(supabase, userId, {
-    inserts: staged.dbInserts,
-    updates: staged.dbUpdates,
+    inserts: prep.combinedDbInserts,
+    updates: prep.combinedDbUpdates,
     deletes: [],
     lockKey: `user:${userId}`,
     idempotencyKey: options.idempotencyKey || null,
   })
 
-  const scheduledRows = mutationRes.inserted.slice(0, staged.placedCount)
-  const unschedRows = mutationRes.inserted.slice(staged.placedCount)
+  const scheduledRows = mutationRes.inserted.slice(0, prep.placedCount)
+  const unschedRows = mutationRes.inserted.slice(prep.placedCount)
 
-  const saved = scheduledRows.map((row, idx) =>
-    enrichScheduleItem({
+  const matLen = prep.materializedInserts.length
+  const saved = scheduledRows.map((row, idx) => {
+    const oneOffMeta = idx >= matLen ? prep.stagedOneOff.placedItemsMeta[idx - matLen] : null
+    return enrichScheduleItem({
       ...row,
-      movability: staged.placedItemsMeta[idx]?.movability,
-      transition_reason: staged.placedItemsMeta[idx]?.transition_reason || null,
-      is_split_part: staged.placedItemsMeta[idx]?.is_split_part || false,
+      movability: oneOffMeta?.movability,
+      transition_reason: oneOffMeta?.transition_reason || null,
+      is_split_part: oneOffMeta?.is_split_part || false,
     })
-  )
+  })
   const unschedulableSaved = unschedRows.map(enrichScheduleItem)
   const moved = mutationRes.updated.map((row) => enrichScheduleItem({ ...row, auto_rescheduled: true }))
 
@@ -1281,10 +1468,11 @@ export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options
     saved,
     unschedulable_saved: unschedulableSaved,
     moved,
-    repeated: staged.repeated,
-    unschedulable: staged.unschedulable,
-    fixedConflicts: staged.fixedConflicts,
-    validation: staged.validation,
+    repeated: prep.stagedOneOff.repeated,
+    unschedulable: prep.stagedOneOff.unschedulable,
+    fixedConflicts: [...prep.stagedOneOff.fixedConflicts, ...prep.longTermConflicts],
+    series_created: prep.newSeriesList,
+    validation: prep.stagedOneOff.validation,
   }
 }
 
@@ -1750,6 +1938,7 @@ export async function runCronosRepairJS(
           preferred_period: c.preferred_period,
           split_group_id: c.split_group_id,
           parent_task_id: c.parent_task_id,
+          ...(c.series_id ? { series_id: c.series_id, occurrence_date: c.occurrence_date, is_exception: true } : {}),
           completion_note: c.reason,
         }),
       }))
@@ -1763,6 +1952,19 @@ export async function runCronosRepairJS(
       lockKey: `user:${userId}`,
       idempotencyKey,
     })
+
+    if (supabase) {
+      for (const c of result.changes || []) {
+        if (c.series_id && c.occurrence_date) {
+          await recordSeriesOccurrenceExceptionJS(supabase, userId, c.series_id, c.occurrence_date, {
+            type: c.unschedulable ? 'skipped' : 'rescheduled',
+            start_time: c.new_start,
+            end_time: c.new_end,
+            reason: c.reason,
+          }).catch(() => {})
+        }
+      }
+    }
   }
 
   let notifRes = null
@@ -1837,40 +2039,107 @@ export async function processScheduleChatTurnJS(
 ) {
   return withUserLockJS(supabase, userId, idempotencyKey, async (lockCtx) => {
     const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
+    const seriesList = supabase ? await fetchRecurrenceSeriesJS(supabase, userId).catch(() => []) : []
     const promptItems = deduplicateScheduleItems(rawItems, tzCtx.offsetMinutes)
     const userPrefs = supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {}
 
-    const prompt = buildChatAgentPrompt(tzCtx, promptItems, message, history)
+    const prompt = buildChatAgentPrompt(tzCtx, promptItems, message, history, seriesList)
     const parsed = await callGemini({
       parts: [{ text: prompt }],
       jsonMode: true,
       perModelTimeoutMs: 18000,
     })
 
-    // STAGE 1: Stage schedule operations purely in memory (zero DB mutations yet)
-    const operations = Array.isArray(parsed?.operations) ? parsed.operations : []
-    const stagedOps = stageScheduleOperations(operations, rawItems, tzCtx, userPrefs)
+    // STAGE 1: Separate scoped recurrence operations (vacation / missed / skip / this_only / this_and_future / entire_series) vs single-item operations
+    const rawOperations = Array.isArray(parsed?.operations) ? parsed.operations : []
+    const nlScopeHint = detectRecurrenceScope(message)
+    const scopedDeleteIds = new Set()
+    const scopedUpdatesMap = new Map()
+    const scopedInserts = []
+    const pendingSeriesUpserts = new Map()
+    const scopedNotes = []
+    const regularOperations = []
+    let workingForOps = [...rawItems]
+
+    // Deterministic vacation op synthesis if user stated vacation range and AI emitted no vacation op
+    if (nlScopeHint === 'vacation' && !rawOperations.some((o) => o?.op === 'vacation' || o?.scope === 'vacation')) {
+      const vac = parseVacationRange(message, tzCtx)
+      if (vac && seriesList.length > 0) {
+        rawOperations.push({ op: 'vacation', scope: 'vacation', vacation_start: vac.start_date, vacation_end: vac.end_date, vacation_reason: vac.reason, raw_message: message })
+      }
+    }
+
+    for (const op of rawOperations) {
+      if (!op || !op.op) continue
+      const opKind = String(op.op).toLowerCase()
+      const matchedSeries = matchRecurrenceSeries(op, seriesList, workingForOps)
+      const effScope = op.scope || (['vacation', 'missed', 'skip'].includes(opKind) ? opKind : null) || (matchedSeries && (nlScopeHint === 'this_and_future' || nlScopeHint === 'entire_series' || nlScopeHint === 'missed') ? nlScopeHint : null)
+
+      if ((effScope === 'vacation' || opKind === 'vacation') || (matchedSeries && effScope && ['this_only', 'this_and_future', 'entire_series', 'missed', 'skip'].includes(effScope))) {
+        const plan = buildScopedSeriesPlan({
+          op: { ...op, scope: effScope, raw_message: message },
+          series: matchedSeries,
+          allSeriesList: seriesList,
+          existingItems: workingForOps,
+          tzCtx,
+          userPrefs,
+          userId,
+        })
+        if (plan.handled) {
+          for (const did of plan.dbDeletes) scopedDeleteIds.add(did)
+          for (const u of plan.dbUpdates) {
+            scopedUpdatesMap.set(u.id, { ...(scopedUpdatesMap.get(u.id) || {}), ...toDbSchedulePatch(u.patch) })
+          }
+          for (const ins of plan.dbInserts) scopedInserts.push(toDbScheduleRow(ins, userId))
+          for (const sr of plan.seriesUpserts) pendingSeriesUpserts.set(sr.id, sr)
+          scopedNotes.push(...plan.notes)
+          workingForOps = workingForOps.filter((it) => !scopedDeleteIds.has(it.id))
+          continue
+        }
+      }
+      regularOperations.push(op)
+    }
+
+    const stagedOps = stageScheduleOperations(regularOperations, workingForOps, tzCtx, userPrefs)
+    for (const did of scopedDeleteIds) {
+      if (!stagedOps.deleteIds.includes(did)) stagedOps.deleteIds.push(did)
+    }
+    for (const [uidKey, uPatch] of scopedUpdatesMap.entries()) {
+      stagedOps.stagedUpdates.set(uidKey, { ...(stagedOps.stagedUpdates.get(uidKey) || {}), ...uPatch })
+    }
+    const postScopedWorking = stagedOps.workingItems.filter((it) => !scopedDeleteIds.has(it.id))
 
     const handledTitles = new Set(
-      [...stagedOps.updatedTasks, ...stagedOps.completedTasks].map((t) => (t.title || '').trim().toLowerCase())
+      [...stagedOps.updatedTasks, ...stagedOps.completedTasks, ...Array.from(pendingSeriesUpserts.values())].map((t) =>
+        (t.title || '').trim().toLowerCase()
+      )
     )
     const rawNewTasks = (Array.isArray(parsed?.tasks) ? parsed.tasks : []).filter(
       (t) => !handledTitles.has((t?.title || '').trim().toLowerCase())
     )
 
-    // STAGE 2: Stage new tasks cleanly against post-op working schedule
-    const stagedAdd = stageExtractedTasksJS({
-      existingItems: stagedOps.workingItems,
+    // STAGE 2: Stage new tasks & new recurring series cleanly against post-op working schedule
+    const prepNew = await prepareTasksAndSeries({
       tasks: rawNewTasks,
+      rawMessage: message,
+      existingItems: [...postScopedWorking, ...scopedInserts],
+      seriesList: [
+        ...seriesList.filter((s) => !pendingSeriesUpserts.has(s.id)),
+        ...Array.from(pendingSeriesUpserts.values()),
+      ],
       userPrefs,
       tzCtx,
+      userId,
+      windowDays: 14,
     })
+    for (const ns of prepNew.newSeriesList) pendingSeriesUpserts.set(ns.id, ns)
+    const stagedAdd = prepNew.stagedOneOff
 
-    // STAGE 3: Run Cronos Adaptive Recovery in memory if triggered (new commitment, overlap, delay, cancellation, early completion, deadline change, unschedulable recovery, or user ask)
+    // STAGE 3: Run Cronos Adaptive Recovery in memory if triggered (temporary disruptions alter ONLY affected occurrence!)
     let cronosRepair = null
-    const workingPostAdd = stagedAdd.workingAfterAdd
+    const workingPostAdd = prepNew.workingAfterAdd
     const newFixedItem = workingPostAdd.find(
-      (it) => String(it.id || '').startsWith('staged-new-') && isFixedCommitmentJS(it)
+      (it) => (String(it.id || '').startsWith('staged-new-') || String(it.id || '').startsWith('staged-rec-')) && isFixedCommitmentJS(it)
     )
     const updatedFixedOrDelayed = stagedOps.updatedTasks.find(
       (it) => isFixedCommitmentJS(it) || stagedOps.triggers.delayedItems.includes(it.id)
@@ -1917,9 +2186,9 @@ export async function processScheduleChatTurnJS(
     }
 
     // STAGE 4: Merge final staged writes and validate COMPLETE resulting schedule BEFORE touching Postgres!
-    const finalInserts = [...stagedAdd.dbInserts]
+    const finalInserts = [...scopedInserts, ...prepNew.combinedDbInserts]
     const finalUpdatesMap = new Map(stagedOps.stagedUpdates)
-    for (const u of stagedAdd.dbUpdates) {
+    for (const u of prepNew.combinedDbUpdates) {
       const prev = finalUpdatesMap.get(u.id) || {}
       finalUpdatesMap.set(u.id, { ...prev, ...u.patch })
     }
@@ -1946,13 +2215,16 @@ export async function processScheduleChatTurnJS(
           preferred_period: c.preferred_period,
           split_group_id: c.split_group_id,
           parent_task_id: c.parent_task_id,
+          ...(c.series_id ? { series_id: c.series_id, occurrence_date: c.occurrence_date, is_exception: true } : {}),
           completion_note: c.reason,
         })
-        if (tid.startsWith('staged-new-')) {
-          const idx = Number(tid.slice('staged-new-'.length))
+        if (tid.startsWith('staged-new-') || tid.startsWith('staged-rec-')) {
+          const idx = tid.startsWith('staged-rec-')
+            ? scopedInserts.length + Number(tid.slice('staged-rec-'.length))
+            : scopedInserts.length + prepNew.materializedInserts.length + Number(tid.slice('staged-new-'.length))
           if (finalInserts[idx]) finalInserts[idx] = { ...finalInserts[idx], ...patch }
         } else if (tid.startsWith('staged-unsched-')) {
-          const idx = stagedAdd.placedCount + Number(tid.slice('staged-unsched-'.length))
+          const idx = scopedInserts.length + prepNew.placedCount + Number(tid.slice('staged-unsched-'.length))
           if (finalInserts[idx]) finalInserts[idx] = { ...finalInserts[idx], ...patch }
         } else {
           const prev = finalUpdatesMap.get(tid) || {}
@@ -1977,20 +2249,77 @@ export async function processScheduleChatTurnJS(
       .filter((it) => !isFixedCommitmentJS(it))
       .map((it) => ({ ...it, task_id: it.id || it.title, split_group_id: it.split_group_id || it.id || it.title }))
     const finalFixed = allFinalActive.filter((it) => isFixedCommitmentJS(it))
-    const finalValidation = validatePlanJS(finalFlexPlan, finalFixed, buildWorkingWindowsJS({
+
+    // Include working windows covering every active flex item date (supports multi-month/year commitments)
+    const valWindows = buildWorkingWindowsJS({
       startDateStr: tzCtx.localDateStr,
       horizonDays: 30,
       wakeTime: userPrefs.wake_time || '06:00',
       sleepTime: userPrefs.sleep_time || '23:00',
       unavailableWindows: userPrefs.unavailable_windows || [],
       tzCtx,
-    }), { checkFixedInternal: true })
+    })
+    const seenValDays = new Set(valWindows.map((w) => w.dayStr))
+    for (const fItem of finalFlexPlan) {
+      if (!fItem.start_time) continue
+      const ld = localDateStrFromMs(parseIsoMs(fItem.start_time), tzCtx.offsetMinutes)
+      if (ld && !seenValDays.has(ld)) {
+        seenValDays.add(ld)
+        valWindows.push(
+          ...buildWorkingWindowsJS({
+            startDateStr: ld,
+            horizonDays: 1,
+            wakeTime: userPrefs.wake_time || '06:00',
+            sleepTime: userPrefs.sleep_time || '23:00',
+            unavailableWindows: userPrefs.unavailable_windows || [],
+            tzCtx,
+            minStartMs: 0,
+          })
+        )
+      }
+    }
+
+    const finalValidation = validatePlanJS(finalFlexPlan, finalFixed, valWindows, { checkFixedInternal: true })
 
     if (finalValidation.flex_valid === false && (stagedOps.updatedTasks.length > 0 || finalInserts.length > 0 || cronosRepair?.repaired)) {
       throw new Error(`Refused to save invalid schedule: ${finalValidation.errors.join('; ')}`)
     }
 
-    // STAGE 5: Single Atomic PostgreSQL Transaction Commit
+    // STAGE 5: Persist recurrence series rules + single Atomic PostgreSQL Transaction Commit
+    const savedSeries = []
+    if (supabase && pendingSeriesUpserts.size > 0) {
+      for (const sObj of pendingSeriesUpserts.values()) {
+        const stored = await upsertRecurrenceSeriesJS(supabase, userId, sObj)
+        savedSeries.push(stored)
+      }
+    }
+
+    // Record occurrence-level exceptions on parent series if Cronos or single-item ops modified any series occurrence
+    if (supabase) {
+      const excTargets = [
+        ...(cronosRepair?.changes || []).filter((c) => c.series_id && c.occurrence_date).map((c) => ({
+          series_id: c.series_id,
+          occurrence_date: c.occurrence_date,
+          patch: { type: c.unschedulable ? 'skipped' : 'rescheduled', start_time: c.new_start, end_time: c.new_end, reason: c.reason },
+        })),
+        ...stagedOps.completedTasks.filter((t) => t.series_id && t.occurrence_date).map((t) => ({
+          series_id: t.series_id,
+          occurrence_date: t.occurrence_date,
+          patch: { type: 'completed', actual_end: t.actual_end || t.end_time },
+        })),
+        ...stagedOps.cancelledTasks.filter((t) => t.series_id && t.occurrence_date).map((t) => ({
+          series_id: t.series_id,
+          occurrence_date: t.occurrence_date,
+          patch: { type: 'skipped', reason: 'Cancelled single occurrence' },
+        })),
+      ]
+      for (const ex of excTargets) {
+        if (!pendingSeriesUpserts.has(ex.series_id)) {
+          await recordSeriesOccurrenceExceptionJS(supabase, userId, ex.series_id, ex.occurrence_date, ex.patch).catch(() => {})
+        }
+      }
+    }
+
     let savedTasks = []
     let unschedulableSaved = []
     let movedOrUpdatedPersisted = []
@@ -2005,16 +2334,19 @@ export async function processScheduleChatTurnJS(
         idempotencyKey,
         expectedFenceToken: lockCtx?.fenceToken ?? null,
       })
-      const scheduledSlice = mut.inserted.slice(0, stagedAdd.placedCount)
-      const extraSlice = mut.inserted.slice(stagedAdd.placedCount)
-      savedTasks = scheduledSlice.map((row, idx) =>
-        enrichScheduleItem({
+      const baseCount = scopedInserts.length + prepNew.placedCount
+      const scheduledSlice = mut.inserted.slice(0, baseCount)
+      const extraSlice = mut.inserted.slice(baseCount)
+      savedTasks = scheduledSlice.map((row, idx) => {
+        const metaIdx = idx - scopedInserts.length - prepNew.materializedInserts.length
+        const oneOffMeta = metaIdx >= 0 ? stagedAdd.placedItemsMeta[metaIdx] : null
+        return enrichScheduleItem({
           ...row,
-          movability: stagedAdd.placedItemsMeta[idx]?.movability,
-          transition_reason: stagedAdd.placedItemsMeta[idx]?.transition_reason || null,
-          is_split_part: stagedAdd.placedItemsMeta[idx]?.is_split_part || false,
+          movability: oneOffMeta?.movability,
+          transition_reason: oneOffMeta?.transition_reason || null,
+          is_split_part: oneOffMeta?.is_split_part || false,
         })
-      )
+      })
       unschedulableSaved = extraSlice.filter((r) => r.status === 'unschedulable').map(enrichScheduleItem)
       const splitInsertsSaved = extraSlice.filter((r) => r.status !== 'unschedulable').map(enrichScheduleItem)
       savedTasks = [...savedTasks, ...splitInsertsSaved]
@@ -2056,7 +2388,10 @@ export async function processScheduleChatTurnJS(
     )
     const repeatedTasks = stagedAdd.repeated
     const displayCancelled = deduplicateScheduleItems(stagedOps.cancelledTasks, tzCtx.offsetMinutes)
-    const allFixedConflicts = cronosRepair?.fixed_conflicts?.length ? cronosRepair.fixed_conflicts : stagedAdd.fixedConflicts
+    const allFixedConflicts = [
+      ...(cronosRepair?.fixed_conflicts?.length ? cronosRepair.fixed_conflicts : stagedAdd.fixedConflicts),
+      ...prepNew.longTermConflicts,
+    ]
     const allUnschedulable = [
       ...stagedAdd.unschedulable.map((u) => ({ title: u.task?.title || u.title, reason: u.reason, required_minutes: u.required_minutes })),
       ...(cronosRepair?.unschedulable_tasks || []),
@@ -2065,6 +2400,9 @@ export async function processScheduleChatTurnJS(
     const allDisplayTasks = [...updatedTasks, ...completedTasks, ...savedTasks, ...movedTasks]
 
     let replyMessage = parsed?.message || ''
+    if (scopedNotes.length > 0 && !replyMessage) {
+      replyMessage = scopedNotes.join(' ')
+    }
     if (movedTasks.length > 0 && !cronosRepair?.repaired) {
       const moveNote = movedTasks.map((m) => `Rebalanced '${m.title}' to accommodate priority deadline.`).join(' ')
       replyMessage = `${replyMessage ? replyMessage + '\n\n' : ''}${moveNote}`
@@ -2082,7 +2420,13 @@ export async function processScheduleChatTurnJS(
     }
 
     let action = 'chat'
-    if (displayCancelled.length > 0 && updatedTasks.length === 0 && savedTasks.length === 0 && !cronosRepair?.repaired) {
+    if (savedSeries.length > 0 && scopedNotes.length === 0 && !cronosRepair?.repaired) {
+      action = 'schedule_saved'
+      if (!replyMessage) replyMessage = `Created recurring commitment (${formatRecurrenceSummary(savedSeries[0])}).`
+    } else if (scopedNotes.length > 0) {
+      action = 'schedule_updated'
+      if (!replyMessage) replyMessage = scopedNotes.join(' ')
+    } else if (displayCancelled.length > 0 && updatedTasks.length === 0 && savedTasks.length === 0 && !cronosRepair?.repaired) {
       action = 'schedule_cleared'
       if (!replyMessage) replyMessage = `Removed ${displayCancelled.length} item(s) from your schedule.`
     } else if (updatedTasks.length > 0 || completedTasks.length > 0 || cronosRepair?.repaired) {
@@ -2119,7 +2463,8 @@ export async function processScheduleChatTurnJS(
       unschedulable_saved: unschedulableSaved,
       fixed_conflicts: allFixedConflicts,
       tasks_cancelled: displayCancelled,
-      operations_applied: operations.length,
+      series_updated: savedSeries,
+      operations_applied: rawOperations.length,
       cronos_repair: cronosRepair,
       validation: cronosRepair?.validation || finalValidation,
       clarification_needed: parsed?.clarification_needed || null,

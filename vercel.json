@@ -48,6 +48,14 @@
             "destination": "/api/v4?route=tasks/:action"
         },
         {
+            "source": "/api/recurrence/:rest*",
+            "destination": "/api/v4?route=recurrence/:rest*"
+        },
+        {
+            "source": "/api/recurrence",
+            "destination": "/api/v4?route=recurrence"
+        },
+        {
             "source": "/api/:rest*",
             "destination": "/api/:rest*"
         },

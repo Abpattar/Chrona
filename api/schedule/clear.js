@@ -1,4 +1,4 @@
-import { setCors, resolveUserId, getSupabase, withUserLockJS, updateUserMeta } from '../_lib/chrona.js'
+import { setCors, resolveUserId, getSupabase, withUserLockJS, updateUserMeta, deleteAllRecurrenceSeriesJS } from '../_lib/chrona.js'
 
 export default async function handler(req, res) {
   setCors(res, 'POST, DELETE, OPTIONS')
@@ -23,6 +23,7 @@ export default async function handler(req, res) {
           throw new Error(updErr.message)
         }
       }
+      await deleteAllRecurrenceSeriesJS(supabase, userId).catch(() => {})
       await updateUserMeta(supabase, userId, { task_sched_meta: {}, unschedulable_items: [] }).catch(() => {})
     })
   }

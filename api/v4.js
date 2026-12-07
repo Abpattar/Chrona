@@ -35,6 +35,15 @@ import {
   callGemini,
   executeScheduleOperations,
   saveExtractedTasks,
+  fetchRecurrenceSeriesJS,
+  upsertRecurrenceSeriesJS,
+  recordSeriesOccurrenceExceptionJS,
+  detectLongTermRecurrenceConflicts,
+  buildScopedSeriesPlan,
+  parseRecurrenceRuleFromNL,
+  buildSeriesMaterializedInserts,
+  expandSeriesOccurrences,
+  newSeriesId,
 } from './_lib/chrona.js'
 
 export const config = {
@@ -633,11 +642,28 @@ export default async function handler(req, res) {
                 preferred_period: c.preferred_period,
                 split_group_id: c.split_group_id,
                 parent_task_id: c.parent_task_id,
+                ...(c.series_id ? { series_id: c.series_id, occurrence_date: c.occurrence_date, is_exception: true } : {}),
                 completion_note: c.reason,
               }),
             })),
           deletes: [],
           lockKey: `user:${userId}`,
+        })
+        for (const c of preview.changes || []) {
+          if (c.series_id && c.occurrence_date) {
+            await recordSeriesOccurrenceExceptionJS(supabase, userId, c.series_id, c.occurrence_date, {
+              type: c.unschedulable ? 'skipped' : 'rescheduled',
+              start_time: c.new_start,
+              end_time: c.new_end,
+              reason: c.reason,
+            }).catch(() => {})
+          }
+        }
+        const seriesListFix = await fetchRecurrenceSeriesJS(supabase, userId).catch(() => [])
+        const ltConflicts = detectLongTermRecurrenceConflicts({
+          candidateItems: [fixedPayload],
+          existingSeriesList: seriesListFix,
+          tzCtx,
         })
         const savedFixed = mut.inserted[0] ? enrichScheduleItem(mut.inserted[0]) : enrichScheduleItem(fixedPayload)
         if (preview.repaired) {
@@ -650,7 +676,7 @@ export default async function handler(req, res) {
         return {
           success: true,
           item: savedFixed,
-          fixed_conflicts: preview.fixed_conflicts,
+          fixed_conflicts: [...(preview.fixed_conflicts || []), ...ltConflicts],
           cronos_repair: preview,
           validation: preview.validation,
         }
@@ -1166,6 +1192,24 @@ export default async function handler(req, res) {
           lockKey: `user:${userId}`,
         })
 
+        if (existing.series_id && existing.occurrence_date) {
+          await recordSeriesOccurrenceExceptionJS(supabase, userId, existing.series_id, existing.occurrence_date, {
+            type: isComplete ? 'completed' : 'skipped',
+            actual_end: isComplete ? actualEndIso : null,
+            reason: finalNote,
+          }).catch(() => {})
+        }
+        for (const c of recovery?.changes || []) {
+          if (c.series_id && c.occurrence_date) {
+            await recordSeriesOccurrenceExceptionJS(supabase, userId, c.series_id, c.occurrence_date, {
+              type: c.unschedulable ? 'skipped' : 'rescheduled',
+              start_time: c.new_start,
+              end_time: c.new_end,
+              reason: c.reason,
+            }).catch(() => {})
+          }
+        }
+
         if (isComplete && wasRescheduled && !prevIds.includes(taskId)) {
           await updateUserMeta(supabase, userId, { rescheduled_task_ids: [taskId, ...prevIds].slice(0, 100) }).catch(() => {})
         }
@@ -1233,6 +1277,12 @@ export default async function handler(req, res) {
             deletes: [itemId],
             lockKey: `user:${userId}`,
           })
+          if (existing?.series_id && existing?.occurrence_date) {
+            await recordSeriesOccurrenceExceptionJS(supabase, userId, existing.series_id, existing.occurrence_date, {
+              type: 'skipped',
+              reason: 'Cancelled occurrence',
+            }).catch(() => {})
+          }
           return {
             success: true,
             id: itemId,
@@ -1336,6 +1386,7 @@ export default async function handler(req, res) {
               preferred_period: c.preferred_period,
               split_group_id: c.split_group_id,
               parent_task_id: c.parent_task_id,
+              ...(c.series_id ? { series_id: c.series_id, occurrence_date: c.occurrence_date, is_exception: true } : {}),
               completion_note: c.reason,
             })
           )
@@ -1347,6 +1398,26 @@ export default async function handler(req, res) {
           deletes: [],
           lockKey: `user:${userId}`,
         })
+
+        if (target.series_id && target.occurrence_date) {
+          await recordSeriesOccurrenceExceptionJS(supabase, userId, target.series_id, target.occurrence_date, {
+            type: body.status === 'missed' ? 'missed' : body.status === 'completed' ? 'completed' : 'rescheduled',
+            start_time: nextStart,
+            end_time: nextEnd,
+            duration_minutes: durMin,
+            reason: body.completion_note || 'Manual occurrence update',
+          }).catch(() => {})
+        }
+        for (const c of repair.changes || []) {
+          if (c.series_id && c.occurrence_date) {
+            await recordSeriesOccurrenceExceptionJS(supabase, userId, c.series_id, c.occurrence_date, {
+              type: c.unschedulable ? 'skipped' : 'rescheduled',
+              start_time: c.new_start,
+              end_time: c.new_end,
+              reason: c.reason,
+            }).catch(() => {})
+          }
+        }
 
         const updatedRow = mut.updated.find((r) => r.id === itemId) || stagedTarget
         return {
@@ -1360,6 +1431,89 @@ export default async function handler(req, res) {
         }
       })
       return res.status(out.errorStatus || out.status || 200).json(out.body)
+    }
+
+    // ── RECURRENCE SERIES MANAGEMENT ROUTES ──────────────────────────────────
+    if (route === 'recurrence/series' || route.startsWith('recurrence/series/')) {
+      const seriesIdParam = route.startsWith('recurrence/series/') ? decodeURIComponent(route.slice('recurrence/series/'.length)) : null
+      if (req.method === 'GET') {
+        const series = await fetchRecurrenceSeriesJS(supabase, userId)
+        let occurrences = []
+        const urlObj = new URL(req.url || '/', 'http://localhost')
+        const startQ = req.query?.start || urlObj.searchParams.get('start') || tzCtx.localDateStr
+        const endQ = req.query?.end || urlObj.searchParams.get('end')
+        if (endQ) {
+          for (const s of series) {
+            if (!seriesIdParam || s.id === seriesIdParam) {
+              occurrences.push(...expandSeriesOccurrences(s, String(startQ).slice(0, 10), String(endQ).slice(0, 10), tzCtx))
+            }
+          }
+        }
+        return res.status(200).json({ success: true, series, occurrences })
+      }
+      if (req.method === 'POST') {
+        const body = await readJsonBody(req)
+        const out = await withUserLockJS(supabase, userId, body.idempotency_key || null, async () => {
+          const existingItems = await fetchRawActiveScheduleItems(supabase, userId)
+          const existingSeries = await fetchRecurrenceSeriesJS(supabase, userId)
+          const meta = await getUserMeta(supabase, userId).catch(() => ({}))
+          if (body.scope === 'vacation' || body.op === 'vacation') {
+            const plan = buildScopedSeriesPlan({
+              op: { op: 'vacation', scope: 'vacation', vacation_start: body.vacation_start, vacation_end: body.vacation_end, vacation_reason: body.vacation_reason },
+              series: seriesIdParam ? existingSeries.find((s) => s.id === seriesIdParam) : null,
+              allSeriesList: existingSeries,
+              existingItems,
+              tzCtx,
+              userPrefs: meta,
+              userId,
+            })
+            for (const sr of plan.seriesUpserts) await upsertRecurrenceSeriesJS(supabase, userId, sr)
+            if (plan.dbDeletes.length > 0 || plan.dbUpdates.length > 0 || plan.dbInserts.length > 0) {
+              await applyScheduleMutationsAtomicJS(supabase, userId, { deletes: plan.dbDeletes, updates: plan.dbUpdates, inserts: plan.dbInserts, lockKey: `user:${userId}` })
+            }
+            return { success: true, scope: 'vacation', series_updated: plan.seriesUpserts, notes: plan.notes }
+          }
+          const parsedRule = parseRecurrenceRuleFromNL(body.recurrence_text || body.title || '', body, tzCtx)
+          if (!parsedRule) return { errorStatus: 400, detail: 'Valid recurrence pattern is required' }
+          const seriesObj = { ...parsedRule, id: newSeriesId() }
+          const mat = buildSeriesMaterializedInserts(seriesObj, existingItems, meta, tzCtx, { windowDays: body.materialize_days || 14, userId })
+          const conflicts = detectLongTermRecurrenceConflicts({ candidateSeries: [seriesObj], existingSeriesList: existingSeries, tzCtx })
+          const savedSeries = await upsertRecurrenceSeriesJS(supabase, userId, seriesObj)
+          const mut = mat.inserts.length > 0
+            ? await applyScheduleMutationsAtomicJS(supabase, userId, { inserts: mat.inserts, lockKey: `user:${userId}` })
+            : { inserted: [] }
+          return { success: true, series: savedSeries, materialized_count: mut.inserted.length, materialized: mut.inserted, conflicts }
+        })
+        return res.status(out.errorStatus || 200).json(out)
+      }
+      if (['PATCH', 'DELETE'].includes(req.method) && seriesIdParam) {
+        const body = req.method === 'PATCH' ? await readJsonBody(req) : {}
+        const out = await withUserLockJS(supabase, userId, body.idempotency_key || null, async () => {
+          const existingItems = await fetchRawActiveScheduleItems(supabase, userId)
+          const existingSeries = await fetchRecurrenceSeriesJS(supabase, userId)
+          const targetSeries = existingSeries.find((s) => s.id === seriesIdParam)
+          if (!targetSeries) return { errorStatus: 404, detail: 'Series not found' }
+          const meta = await getUserMeta(supabase, userId).catch(() => ({}))
+          const opKind = req.method === 'DELETE' ? 'cancel' : (body.op || 'reschedule')
+          const scope = body.scope || 'entire_series'
+          const plan = buildScopedSeriesPlan({
+            op: { op: opKind, scope, effective_date: body.effective_date, new_local_time: body.local_start_time, new_recurrence: body.new_recurrence, updates: body.updates || body },
+            series: targetSeries,
+            allSeriesList: existingSeries,
+            existingItems,
+            tzCtx,
+            userPrefs: meta,
+            userId,
+          })
+          const updatedSeries = []
+          for (const sr of plan.seriesUpserts) updatedSeries.push(await upsertRecurrenceSeriesJS(supabase, userId, sr))
+          if (plan.dbInserts.length > 0 || plan.dbUpdates.length > 0 || plan.dbDeletes.length > 0) {
+            await applyScheduleMutationsAtomicJS(supabase, userId, { inserts: plan.dbInserts, updates: plan.dbUpdates, deletes: plan.dbDeletes, lockKey: `user:${userId}` })
+          }
+          return { success: true, scope, series_updated: updatedSeries, notes: plan.notes }
+        })
+        return res.status(out.errorStatus || 200).json(out)
+      }
     }
 
     return res.status(404).json({ detail: `Route not found: ${route}` })

@@ -220,14 +220,16 @@ export default function CalendarView() {
 
   const fetchSchedule = useCallback(async () => {
     try {
-      const data = await api.scheduleItems()
+      const rangeStart = currentWeekStart.startOf('isoWeek').toISOString()
+      const rangeEnd = currentWeekStart.endOf('isoWeek').toISOString()
+      const data = await api.scheduleItems(rangeStart, rangeEnd)
       setEvents(data.items || [])
     } catch (err) {
       console.error('Schedule fetch error:', err)
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [currentWeekStart])
 
   useEffect(() => {
     fetchSchedule()
