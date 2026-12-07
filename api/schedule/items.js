@@ -50,10 +50,21 @@ export default async function handler(req, res) {
       completion_note: body.completion_note || null,
     }
 
-    const result = await withUserLockJS(userId, idempotencyKey, async () => {
+    const result = await withUserLockJS(supabase, userId, idempotencyKey, async () => {
       const saveRes = await saveExtractedTasks(supabase, userId, [manualTask], tzCtx)
       if (saveRes.saved.length === 0 && saveRes.unschedulable.length > 0) {
-        return { errorStatus: 422, payload: { success: false, detail: saveRes.unschedulable[0].reason, unschedulable: saveRes.unschedulable, validation: saveRes.validation } }
+        return {
+          status: 200,
+          payload: {
+            success: true,
+            item: saveRes.unschedulable_saved?.[0] || null,
+            recoverable: true,
+            status: 'unschedulable',
+            detail: saveRes.unschedulable[0].reason,
+            unschedulable: saveRes.unschedulable,
+            validation: saveRes.validation,
+          },
+        }
       }
       if (saveRes.saved.length === 0 && saveRes.repeated.length > 0) {
         return { status: 200, payload: { success: true, item: saveRes.repeated[0], repeated: true, validation: saveRes.validation } }
@@ -88,15 +99,9 @@ export default async function handler(req, res) {
 
   if (supabase) {
     try {
-      const { data } = await supabase
-        .from('schedule_items')
-        .select('*')
-        .eq('user_id', userId)
-        .neq('status', 'cancelled')
-        .order('start_time', { ascending: true })
-
-      if (data && data.length > 0) {
-        items = data.map(enrichScheduleItem)
+      const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
+      if (rawItems.length > 0) {
+        items = rawItems
       } else {
         const { data: evts } = await supabase
           .from('events')

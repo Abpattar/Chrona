@@ -252,14 +252,28 @@ export async function callGemini({ parts, jsonMode = false, perModelTimeoutMs = 
 export async function fetchRawActiveScheduleItems(supabase, userId) {
   if (!supabase) return []
   try {
-    const { data, error } = await supabase
-      .from('schedule_items')
-      .select('*')
-      .eq('user_id', userId)
-      .neq('status', 'cancelled')
-      .order('start_time', { ascending: true })
-    if (error || !Array.isArray(data)) return []
-    return data.map(enrichScheduleItem)
+    const [{ data, error }, meta] = await Promise.all([
+      supabase
+        .from('schedule_items')
+        .select('*')
+        .eq('user_id', userId)
+        .neq('status', 'cancelled')
+        .order('start_time', { ascending: true }),
+      getUserMeta(supabase, userId).catch(() => ({})),
+    ])
+    const schedMetaMap = meta?.task_sched_meta || {}
+    const tableRows = !error && Array.isArray(data)
+      ? data.map((row) => enrichScheduleItem({ ...(schedMetaMap[row.id] || {}), ...row }))
+      : []
+
+    const existingIds = new Set(tableRows.map((r) => r.id))
+    const metaUnsched = Array.isArray(meta?.unschedulable_items)
+      ? meta.unschedulable_items
+          .filter((u) => u && u.id && !existingIds.has(u.id) && u.status !== 'cancelled')
+          .map((u) => enrichScheduleItem(u))
+      : []
+
+    return [...tableRows, ...metaUnsched]
   } catch (err) {
     console.warn('fetchRawActiveScheduleItems error:', err.message)
     return []
@@ -326,7 +340,7 @@ Return ONLY valid JSON with this exact structure:
   "message": "Clear, concise reply confirming exact actions taken or answering the user's question.",
   "operations": [
     {
-      "op": "reschedule|update|cancel|delete|complete|clear_range|clear_all",
+      "op": "reschedule|update|cancel|delete|complete|delay|clear_range|clear_all",
       "target_id": "exact UUID from CURRENT SCHEDULE ITEMS if targeting a specific item, else null",
       "match_title": "optional title/keyword to match when target_id is null (e.g. 'exam' or 'meeting')",
       "match_date": "optional YYYY-MM-DD local date to match old item(s) (e.g. '2026-11-28')",
@@ -337,6 +351,9 @@ Return ONLY valid JSON with this exact structure:
         "title": "optional new/preserved title",
         "start_time": "optional new ISO datetime with offset ${tzCtx.offsetStr}",
         "end_time": "optional new ISO datetime with offset ${tzCtx.offsetStr}",
+        "deadline": "optional new ISO deadline datetime with offset ${tzCtx.offsetStr}",
+        "actual_end": "optional ISO datetime if completed early/late",
+        "delay_minutes": 0,
         "duration_minutes": 60,
         "priority": 2,
         "movability": "immovable|negotiable|fluid",
@@ -448,17 +465,44 @@ async function deleteRowsFromSupabase(supabase, userId, ids) {
   }
 }
 
-export async function executeScheduleOperations(supabase, userId, operations, existingItems, tzCtx) {
+/**
+ * Pure in-memory staging for schedule operations. Produces staged deletes,
+ * updates, resulting working items, and Cronos recovery triggers without mutating DB.
+ */
+export function stageScheduleOperations(operations, existingItems, tzCtx, userPrefs = {}) {
   const updatedTasks = []
   const cancelledTasks = []
   const completedTasks = []
+  const deleteIds = new Set()
+  const stagedUpdates = new Map()
   let workingItems = [...(existingItems || [])]
 
-  if (!Array.isArray(operations) || operations.length === 0) {
-    return { updatedTasks, cancelledTasks, completedTasks, workingItems }
+  const triggers = {
+    hasDelay: false,
+    hasCancellation: false,
+    hasEarlyCompletion: false,
+    hasDeadlineChange: false,
+    hasMove: false,
+    delayedItems: [],
+    freedWindows: [],
   }
 
-  const userPrefs = supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {}
+  if (!Array.isArray(operations) || operations.length === 0) {
+    return {
+      updatedTasks,
+      cancelledTasks,
+      completedTasks,
+      deleteIds: [],
+      stagedUpdates,
+      workingItems,
+      triggers,
+    }
+  }
+
+  const upsertStagedUpdate = (id, patch) => {
+    const prev = stagedUpdates.get(id) || {}
+    stagedUpdates.set(id, { ...prev, ...patch })
+  }
 
   for (const op of operations) {
     const kind = String(op?.op || '').toLowerCase()
@@ -466,18 +510,15 @@ export async function executeScheduleOperations(supabase, userId, operations, ex
 
     if (kind === 'clear_all') {
       const targets = workingItems.filter((it) => it.status !== 'cancelled')
-      if (supabase) {
-        const { error } = await supabase.from('schedule_items').delete().eq('user_id', userId)
-        if (error) {
-          const { error: updErr } = await supabase
-            .from('schedule_items')
-            .update({ status: 'cancelled' })
-            .eq('user_id', userId)
-          if (updErr) throw new Error(`Failed to clear schedule: ${updErr.message}`)
+      for (const t of targets) {
+        if (t.id) {
+          deleteIds.add(t.id)
+          stagedUpdates.delete(t.id)
         }
       }
       cancelledTasks.push(...targets)
       workingItems = []
+      triggers.hasCancellation = triggers.hasCancellation || targets.length > 0
       continue
     }
 
@@ -495,14 +536,17 @@ export async function executeScheduleOperations(supabase, userId, operations, ex
         return !Number.isNaN(ms) && ms >= rStartMs && ms <= rEndMs
       })
 
-      if (targets.length > 0 && supabase) {
-        const ids = targets.map((t) => t.id).filter(Boolean)
-        await deleteRowsFromSupabase(supabase, userId, ids)
+      const removedIds = new Set()
+      for (const t of targets) {
+        if (t.id) {
+          deleteIds.add(t.id)
+          stagedUpdates.delete(t.id)
+          removedIds.add(t.id)
+        }
       }
-
-      const removedIds = new Set(targets.map((t) => t.id))
       cancelledTasks.push(...targets)
       workingItems = workingItems.filter((it) => !removedIds.has(it.id))
+      if (targets.length > 0) triggers.hasCancellation = true
       continue
     }
 
@@ -510,120 +554,237 @@ export async function executeScheduleOperations(supabase, userId, operations, ex
     if (targets.length === 0) continue
 
     if (kind === 'cancel' || kind === 'delete') {
-      const ids = targets.map((t) => t.id).filter(Boolean)
-      await deleteRowsFromSupabase(supabase, userId, ids)
-      const removedIds = new Set(ids)
+      const removedIds = new Set()
+      for (const t of targets) {
+        if (t.id) {
+          deleteIds.add(t.id)
+          stagedUpdates.delete(t.id)
+          removedIds.add(t.id)
+        }
+        if (t.start_time && t.end_time) {
+          triggers.freedWindows.push({ start: t.start_time, end: t.end_time })
+        }
+      }
       cancelledTasks.push(...targets)
       workingItems = workingItems.filter((it) => !removedIds.has(it.id))
+      triggers.hasCancellation = true
       continue
     }
 
     if (kind === 'complete') {
-      const ids = targets.map((t) => t.id).filter(Boolean)
-      const nowIso = new Date().toISOString()
-      if (supabase && ids.length > 0) {
-        const { error } = await supabase
-          .from('schedule_items')
-          .update({ status: 'completed', actual_end: nowIso })
-          .eq('user_id', userId)
-          .in('id', ids)
-        if (error) throw new Error(`Failed to complete schedule items: ${error.message}`)
-      }
+      const u = op.updates || {}
+      const nowIso = normalizeIso(u.actual_end, tzCtx.offsetStr) || new Date().toISOString()
+      const actualEndMs = new Date(nowIso).getTime()
       for (const t of targets) {
-        const doneItem = enrichScheduleItem({ ...t, status: 'completed', actual_end: nowIso })
+        const patch = toDbSchedulePatch({
+          status: 'completed',
+          actual_end: nowIso,
+          remaining_duration_minutes: 0,
+          completion_note: u.completion_note || t.completion_note || null,
+        })
+        if (t.id) upsertStagedUpdate(t.id, patch)
+        const schedEndMs = t.end_time ? new Date(t.end_time).getTime() : NaN
+        if (!Number.isNaN(schedEndMs) && !Number.isNaN(actualEndMs) && schedEndMs - actualEndMs >= 15 * 60000) {
+          triggers.hasEarlyCompletion = true
+          triggers.freedWindows.push({ start: nowIso, end: new Date(schedEndMs).toISOString() })
+        }
+        const doneItem = enrichScheduleItem({ ...t, ...patch })
         completedTasks.push(doneItem)
         workingItems = workingItems.map((it) => (it.id === t.id ? doneItem : it))
       }
       continue
     }
 
-    if (kind === 'reschedule' || kind === 'update' || kind === 'move') {
+    if (kind === 'reschedule' || kind === 'update' || kind === 'move' || kind === 'delay') {
       const u = op.updates || {}
-      // Update primary target; remove any duplicate siblings so no ghost remains on old slot
       const primary = targets[0]
       const duplicateSiblings = targets.slice(1)
       if (duplicateSiblings.length > 0) {
-        const dupIds = duplicateSiblings.map((d) => d.id).filter(Boolean)
-        await deleteRowsFromSupabase(supabase, userId, dupIds)
-        const dupSet = new Set(dupIds)
+        const dupSet = new Set()
+        for (const d of duplicateSiblings) {
+          if (d.id) {
+            deleteIds.add(d.id)
+            stagedUpdates.delete(d.id)
+            dupSet.add(d.id)
+          }
+        }
         workingItems = workingItems.filter((it) => !dupSet.has(it.id))
       }
 
       const target = primary
+      const origDurMin = Math.max(
+        15,
+        Number(target.original_duration_minutes || target.duration_minutes) || 60
+      )
       const durMin = Math.max(
         15,
-        Math.min(720, Number(u.duration_minutes || target.duration_minutes) || 60)
+        Math.min(720, Number(u.duration_minutes || target.duration_minutes || origDurMin) || 60)
       )
       let newStartIso = normalizeIso(u.start_time, tzCtx.offsetStr)
       let newEndIso = normalizeIso(u.end_time, tzCtx.offsetStr)
+      const newDeadlineIso = u.deadline !== undefined ? normalizeIso(u.deadline, tzCtx.offsetStr) : target.deadline
+      const delayMin = Number(u.delay_minutes || 0)
+
+      if ((kind === 'delay' || delayMin > 0) && !newStartIso && target.start_time) {
+        const shiftMin = delayMin > 0 ? delayMin : 30
+        const sMs = new Date(target.start_time).getTime()
+        const eMs = target.end_time ? new Date(target.end_time).getTime() : sMs + durMin * 60000
+        if (!Number.isNaN(sMs)) {
+          newStartIso = new Date(sMs + shiftMin * 60000).toISOString()
+          newEndIso = new Date(eMs + shiftMin * 60000).toISOString()
+          triggers.hasDelay = true
+          triggers.delayedItems.push(target.id || target.title)
+        }
+      }
 
       if (!newStartIso && kind === 'reschedule') {
         const others = workingItems.filter((it) => it.id !== target.id)
         const oldMs = target.start_time ? new Date(target.start_time).getTime() : null
-        const slot = findNextOpenSlot(durMin, others, tzCtx, oldMs, userPrefs)
-        if (!slot?.startIso) {
-          throw new Error(`No conflict-free slot available within working hours to reschedule '${target.title}'.`)
+        const slot = findNextOpenSlot(durMin, others, tzCtx, oldMs, userPrefs, newDeadlineIso)
+        if (slot?.startIso) {
+          newStartIso = slot.startIso
+          newEndIso = slot.endIso
+        } else {
+          // Leave existing start/end intact for Cronos recovery/unschedulable marking
+          triggers.hasMove = true
         }
-        newStartIso = slot.startIso
-        newEndIso = slot.endIso
       }
 
       if (newStartIso && (!newEndIso || new Date(newEndIso).getTime() <= new Date(newStartIso).getTime())) {
         newEndIso = new Date(new Date(newStartIso).getTime() + durMin * 60000).toISOString()
       }
 
-      const isMoveOrReschedule = kind === 'reschedule' || kind === 'move' || Boolean(newStartIso)
+      const finalStartIso = newStartIso || target.start_time
+      const finalEndIso = newEndIso || target.end_time
+      if (finalStartIso && finalEndIso && new Date(finalEndIso) <= new Date(finalStartIso)) {
+        throw new Error(`Invalid time range for '${target.title}': end_time must be after start_time.`)
+      }
+
+      const isMoveOrReschedule = kind === 'reschedule' || kind === 'move' || kind === 'delay' || Boolean(newStartIso)
+      if (isMoveOrReschedule) triggers.hasMove = true
+      if (delayMin > 0 || kind === 'delay' || (finalStartIso && target.start_time && new Date(finalStartIso) > new Date(target.start_time))) {
+        triggers.hasDelay = true
+      }
+      if (u.deadline !== undefined && newDeadlineIso !== target.deadline) {
+        triggers.hasDeadlineChange = true
+      }
+
       const patch = toDbSchedulePatch({
-        status: u.status || (isMoveOrReschedule ? 'rescheduled' : 'scheduled'),
+        status: u.status || (isMoveOrReschedule ? 'rescheduled' : target.status || 'scheduled'),
         title: u.title && u.title.trim() ? u.title.trim() : undefined,
         start_time: newStartIso || undefined,
         end_time: newEndIso || undefined,
-        deadline: u.deadline !== undefined ? normalizeIso(u.deadline, tzCtx.offsetStr) : undefined,
+        deadline: u.deadline !== undefined ? newDeadlineIso : undefined,
         priority: u.priority !== undefined ? Math.max(1, Math.min(4, Number(u.priority) || 3)) : undefined,
         flexibility: u.movability ? u.movability !== 'immovable' : undefined,
+        duration_minutes: durMin,
+        original_duration_minutes: origDurMin,
+        remaining_duration_minutes: durMin,
         completion_note:
           u.completion_note !== undefined
             ? u.completion_note
+            : kind === 'delay' || delayMin > 0
+            ? `Delayed (${delayMin || 30}m)`
             : isMoveOrReschedule
             ? 'Rescheduled via Chrona AI'
             : undefined,
       })
 
-      let updatedRow = { ...target, ...patch }
-      if (supabase && target.id) {
-        const { data, error } = await supabase
-          .from('schedule_items')
-          .update(patch)
-          .eq('id', target.id)
-          .eq('user_id', userId)
-          .select()
-          .single()
-        if (error) {
-          throw new Error(`Failed to update schedule item: ${error.message}`)
-        }
-        if (data) updatedRow = data
-        if (isMoveOrReschedule) {
-          try {
-            const curMeta = await getUserMeta(supabase, userId)
-            const prevIds = Array.isArray(curMeta.rescheduled_task_ids) ? curMeta.rescheduled_task_ids : []
-            if (!prevIds.includes(target.id)) {
-              await updateUserMeta(supabase, userId, { rescheduled_task_ids: [target.id, ...prevIds].slice(0, 100) })
-            }
-          } catch {}
-        }
-      }
-
-      const enriched = enrichScheduleItem({
-        ...updatedRow,
+      if (target.id) upsertStagedUpdate(target.id, patch)
+      const updatedRow = enrichScheduleItem({
+        ...target,
+        ...patch,
         movability: u.movability || target.movability,
         auto_rescheduled: kind === 'reschedule',
       })
-      updatedTasks.push(enriched)
-      workingItems = workingItems.map((it) => (it.id === target.id ? enriched : it))
+      updatedTasks.push(updatedRow)
+      workingItems = workingItems.map((it) => (it.id === target.id ? updatedRow : it))
     }
   }
 
-  return { updatedTasks, cancelledTasks, completedTasks, workingItems }
+  return {
+    updatedTasks,
+    cancelledTasks,
+    completedTasks,
+    deleteIds: [...deleteIds],
+    stagedUpdates,
+    workingItems,
+    triggers,
+  }
+}
+
+export async function executeScheduleOperations(supabase, userId, operations, existingItems, tzCtx, options = {}) {
+  const userPrefs =
+    options.userPrefs || (supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {})
+  const staged = stageScheduleOperations(operations, existingItems, tzCtx, userPrefs)
+
+  if (options.stageOnly) {
+    return staged
+  }
+
+  if (staged.deleteIds.length === 0 && staged.stagedUpdates.size === 0) {
+    return staged
+  }
+
+  // Run Cronos recovery + complete-plan validation BEFORE committing any change to Postgres!
+  const recovery = runCronosAdaptiveRepairJS({
+    allItems: staged.workingItems,
+    disruptionItem: hasAnyOverlapJS(staged.workingItems),
+    userPrefs,
+    tzCtx,
+    triggerContext: {
+      type: staged.triggers.hasDelay
+        ? 'delay'
+        : staged.triggers.hasDeadlineChange
+        ? 'deadline_change'
+        : staged.triggers.hasCancellation
+        ? 'cancellation'
+        : staged.triggers.hasEarlyCompletion
+        ? 'early_completion'
+        : 'manual_reschedule',
+      freedWindow: staged.triggers.freedWindows[0] || null,
+    },
+  })
+
+  if (recovery.validation && recovery.validation.flex_valid === false) {
+    throw new Error(`Constraint validation failed: ${(recovery.validation.errors || []).join('; ')}`)
+  }
+
+  for (const ch of recovery.changes || []) {
+    if (!ch.task_id) continue
+    const prev = staged.stagedUpdates.get(ch.task_id) || {}
+    staged.stagedUpdates.set(
+      ch.task_id,
+      toDbSchedulePatch({
+        ...prev,
+        ...(ch.is_split ? { title: ch.title } : {}),
+        start_time: ch.new_start,
+        end_time: ch.new_end,
+        status: ch.status || (ch.unschedulable ? 'unschedulable' : 'rescheduled'),
+        duration_minutes: ch.duration_minutes,
+        original_duration_minutes: ch.original_duration_minutes,
+        remaining_duration_minutes: ch.remaining_duration_minutes,
+        splittable: ch.splittable,
+        depends_on: ch.depends_on,
+        preferred_period: ch.preferred_period,
+        split_group_id: ch.split_group_id,
+        parent_task_id: ch.parent_task_id,
+        completion_note: ch.reason,
+      })
+    )
+  }
+
+  const updates = [...staged.stagedUpdates.entries()].map(([id, patch]) => ({ id, patch }))
+  const inserts = (recovery.inserts || []).map((ins) => toDbScheduleRow(ins, userId))
+
+  await applyScheduleMutationsAtomicJS(supabase, userId, {
+    inserts,
+    updates,
+    deletes: staged.deleteIds,
+    lockKey: `user:${userId}`,
+  })
+
+  return { ...staged, cronosRepair: recovery }
 }
 
 export function buildExtractionPrompt(tzCtx, userNote = '') {
@@ -675,13 +836,15 @@ function normalizeIso(dtStr, offsetStr) {
   return parsed.toISOString()
 }
 
-export function findNextOpenSlot(durationMin, existingItems, tzCtx, earliestStartMs = null, userPrefs = {}) {
+export function findNextOpenSlot(durationMin, existingItems, tzCtx, earliestStartMs = null, userPrefs = {}, deadlineIso = null) {
   const durMin = Math.max(15, Math.min(720, Number(durationMin) || 60))
   const nowMs = tzCtx?.now ? tzCtx.now.getTime() : Date.now()
   const baseMinMs = Math.max(
     nowMs + 5 * 60000,
     earliestStartMs && !Number.isNaN(earliestStartMs) ? earliestStartMs : 0
   )
+  const dlMsRaw = deadlineIso ? new Date(deadlineIso).getTime() : NaN
+  const dlMs = Number.isNaN(dlMsRaw) ? null : dlMsRaw
   const startDateStr = localDateStrFromMs(baseMinMs, tzCtx?.offsetMinutes || 330)
   const workingWindows = buildWorkingWindowsJS({
     startDateStr,
@@ -700,7 +863,7 @@ export function findNextOpenSlot(durationMin, existingItems, tzCtx, earliestStar
     workingWindows,
     occupied,
     earliestMs: baseMinMs,
-    deadlineMs: null,
+    deadlineMs: dlMs,
     preferStartMs: earliestStartMs,
     prefPeriod: userPrefs.preferred_period || null,
     tzCtx,
@@ -754,11 +917,21 @@ export function enrichScheduleItem(row) {
   const durationMinutes =
     !Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs
       ? Math.round((endMs - startMs) / 60000)
-      : row.duration_minutes || 60
+      : row.duration_minutes || row.original_duration_minutes || 60
 
   const enriched = {
     ...row,
     duration_minutes: durationMinutes,
+    original_duration_minutes: Number(row.original_duration_minutes || durationMinutes),
+    remaining_duration_minutes:
+      row.status === 'completed'
+        ? 0
+        : Number(row.remaining_duration_minutes ?? durationMinutes),
+    depends_on: Array.isArray(row.depends_on) ? row.depends_on : (row.depends_on ? [row.depends_on] : []),
+    splittable: row.splittable !== undefined && row.splittable !== null ? Boolean(row.splittable) : undefined,
+    preferred_period: row.preferred_period || null,
+    split_group_id: row.split_group_id || null,
+    parent_task_id: row.parent_task_id || null,
     movability: row.movability || (row.flexibility === false ? 'immovable' : 'fluid'),
   }
   enriched.action_links = row.action_links || getTaskActionLinks(enriched)
@@ -846,35 +1019,27 @@ export function deduplicateScheduleItems(items, offsetMinutes = 330) {
   return kept.sort((a, b) => new Date(a.start_time || 0) - new Date(b.start_time || 0))
 }
 
-export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options = {}) {
+/**
+ * Stage incoming extracted tasks using constraint-aware EDF solver without mutating DB.
+ */
+export function stageExtractedTasksJS({ existingItems = [], tasks = [], userPrefs = {}, tzCtx, horizonDays = 14, minStartMs = null }) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return {
-      saved: [],
-      moved: [],
+      dbInserts: [],
+      dbUpdates: [],
+      placedItemsMeta: [],
+      unschedulableInserts: [],
       repeated: [],
       unschedulable: [],
       fixedConflicts: [],
       validation: { valid: true, flex_valid: true, errors: [], fixed_conflicts: [] },
-    }
-  }
-
-  let existing = Array.isArray(options.existingItems) ? [...options.existingItems] : []
-  if (supabase && !options.existingItems) {
-    try {
-      const { data } = await supabase
-        .from('schedule_items')
-        .select('*')
-        .eq('user_id', userId)
-        .neq('status', 'cancelled')
-      if (Array.isArray(data)) existing = data
-    } catch (err) {
-      console.warn('Could not read existing schedule_items:', err.message)
+      workingAfterAdd: [...existingItems],
     }
   }
 
   const repeated = []
   const uniqueNormalized = []
-  const workingCheckList = [...existing]
+  const workingCheckList = [...existingItems]
 
   for (const raw of tasks) {
     const title = (raw?.title || '').trim()
@@ -910,6 +1075,8 @@ export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options
       title,
       task_type: taskType,
       duration_minutes: durationMin,
+      original_duration_minutes: Number(raw.original_duration_minutes || durationMin),
+      remaining_duration_minutes: durationMin,
       start_time: startIso,
       preferred_start: startIso,
       end_time: endIso,
@@ -927,73 +1094,179 @@ export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options
 
   if (uniqueNormalized.length === 0) {
     return {
-      saved: [],
-      moved: [],
+      dbInserts: [],
+      dbUpdates: [],
+      placedItemsMeta: [],
+      unschedulableInserts: [],
       repeated,
       unschedulable: [],
       fixedConflicts: [],
       validation: { valid: true, flex_valid: true, errors: [], fixed_conflicts: [] },
+      workingAfterAdd: [...existingItems],
     }
   }
 
-  const userPrefs = options.userPrefs || (supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {})
   const plan = scheduleBatchEDFJS({
-    existingItems: existing,
+    existingItems,
     incomingTasks: uniqueNormalized,
     userPrefs,
     tzCtx,
-    horizonDays: options.horizonDays || 14,
-    minStartMs: options.minStartMs ?? null,
+    horizonDays,
+    minStartMs,
   })
 
   if (plan.validation && plan.validation.flex_valid === false) {
     throw new Error(`Schedule validation failed: ${(plan.validation.errors || []).join('; ')}`)
   }
 
-  const allToInsert = [...plan.fixedPlacements, ...plan.placements]
-  const dbInserts = allToInsert.map((item) => {
+  const allScheduled = [...plan.fixedPlacements, ...plan.placements]
+  const dbScheduledInserts = allScheduled.map((item) => {
     const noteParts = []
     if (item.venue) noteParts.push(`Venue: ${item.venue}`)
     if (item.transition_reason) noteParts.push(item.transition_reason)
     if (item.is_split_part) noteParts.push('Split block')
     if (item.was_shifted_from_preferred) noteParts.push('Shifted to avoid conflict')
     if (item.completion_note && noteParts.length === 0) noteParts.push(item.completion_note)
-    return toDbScheduleRow(
-      {
-        ...item,
-        status: 'scheduled',
-        completion_note: noteParts.length > 0 ? noteParts.join(' · ') : null,
-      },
-      userId
-    )
+    return toDbScheduleRow({
+      ...item,
+      status: 'scheduled',
+      completion_note: noteParts.length > 0 ? noteParts.join(' · ') : null,
+    })
   })
 
-  const dbUpdates = plan.movedExisting
-    .filter((m) => m.id)
-    .map((m) => ({
-      id: m.id,
-      patch: toDbSchedulePatch({
+  const dbUnschedulableInserts = (plan.unschedulable || []).map((u, idx) =>
+    toDbScheduleRow({
+      ...u.task,
+      id: undefined,
+      start_time: null,
+      end_time: null,
+      status: 'unschedulable',
+      completion_note: u.reason,
+      _unschedIndex: idx,
+    })
+  )
+
+  const dbInserts = [...dbScheduledInserts, ...dbUnschedulableInserts]
+  const movedMap = new Map()
+  for (const m of plan.movedExisting) {
+    if (!m.id) continue
+    movedMap.set(
+      m.id,
+      toDbSchedulePatch({
         start_time: m.start_time,
         end_time: m.end_time,
         status: 'rescheduled',
+        duration_minutes: m.duration_minutes,
+        original_duration_minutes: m.original_duration_minutes || m.duration_minutes,
+        remaining_duration_minutes: m.duration_minutes,
         completion_note: m.completion_note || 'Rebalanced for priority deadline',
-      }),
-    }))
+      })
+    )
+  }
 
-  const mutationRes = await applyScheduleMutationsAtomicJS(supabase, userId, {
-    inserts: dbInserts,
-    updates: dbUpdates,
-    deletes: [],
+  const movedIds = new Set(movedMap.keys())
+  const workingAfterAdd = [
+    ...existingItems.map((it) => (movedIds.has(it.id) ? enrichScheduleItem({ ...it, ...movedMap.get(it.id) }) : it)),
+    ...dbScheduledInserts.map((r, i) =>
+      enrichScheduleItem({
+        ...r,
+        id: allScheduled[i]?.id || `staged-new-${i}`,
+        movability: allScheduled[i]?.movability,
+        transition_reason: allScheduled[i]?.transition_reason || null,
+        is_split_part: allScheduled[i]?.is_split_part || false,
+      })
+    ),
+    ...dbUnschedulableInserts.map((r, i) =>
+      enrichScheduleItem({
+        ...r,
+        id: `staged-unsched-${i}`,
+      })
+    ),
+  ]
+
+  return {
+    dbInserts,
+    dbUpdates: [...movedMap.entries()].map(([id, patch]) => ({ id, patch })),
+    placedCount: dbScheduledInserts.length,
+    placedItemsMeta: allScheduled,
+    unschedulableInserts: dbUnschedulableInserts,
+    repeated,
+    unschedulable: plan.unschedulable,
+    fixedConflicts: plan.fixedConflicts,
+    validation: plan.validation,
+    workingAfterAdd,
+  }
+}
+
+export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options = {}) {
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    return {
+      saved: [],
+      unschedulable_saved: [],
+      moved: [],
+      repeated: [],
+      unschedulable: [],
+      fixedConflicts: [],
+      validation: { valid: true, flex_valid: true, errors: [], fixed_conflicts: [] },
+    }
+  }
+
+  let existing = Array.isArray(options.existingItems) ? [...options.existingItems] : []
+  if (supabase && !options.existingItems) {
+    try {
+      const { data } = await supabase
+        .from('schedule_items')
+        .select('*')
+        .eq('user_id', userId)
+        .neq('status', 'cancelled')
+      if (Array.isArray(data)) existing = data
+    } catch (err) {
+      console.warn('Could not read existing schedule_items:', err.message)
+    }
+  }
+
+  const userPrefs = options.userPrefs || (supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {})
+  const staged = stageExtractedTasksJS({
+    existingItems: existing,
+    tasks,
+    userPrefs,
+    tzCtx,
+    horizonDays: options.horizonDays || 14,
+    minStartMs: options.minStartMs ?? null,
   })
 
-  const saved = mutationRes.inserted.map((row, idx) =>
+  if (staged.dbInserts.length === 0 && staged.dbUpdates.length === 0) {
+    return {
+      saved: [],
+      unschedulable_saved: [],
+      moved: [],
+      repeated: staged.repeated,
+      unschedulable: staged.unschedulable,
+      fixedConflicts: staged.fixedConflicts,
+      validation: staged.validation,
+    }
+  }
+
+  const mutationRes = await applyScheduleMutationsAtomicJS(supabase, userId, {
+    inserts: staged.dbInserts,
+    updates: staged.dbUpdates,
+    deletes: [],
+    lockKey: `user:${userId}`,
+    idempotencyKey: options.idempotencyKey || null,
+  })
+
+  const scheduledRows = mutationRes.inserted.slice(0, staged.placedCount)
+  const unschedRows = mutationRes.inserted.slice(staged.placedCount)
+
+  const saved = scheduledRows.map((row, idx) =>
     enrichScheduleItem({
       ...row,
-      movability: allToInsert[idx]?.movability,
-      transition_reason: allToInsert[idx]?.transition_reason || null,
-      is_split_part: allToInsert[idx]?.is_split_part || false,
+      movability: staged.placedItemsMeta[idx]?.movability,
+      transition_reason: staged.placedItemsMeta[idx]?.transition_reason || null,
+      is_split_part: staged.placedItemsMeta[idx]?.is_split_part || false,
     })
   )
+  const unschedulableSaved = unschedRows.map(enrichScheduleItem)
   const moved = mutationRes.updated.map((row) => enrichScheduleItem({ ...row, auto_rescheduled: true }))
 
   if (supabase && moved.length > 0) {
@@ -1006,11 +1279,12 @@ export async function saveExtractedTasks(supabase, userId, tasks, tzCtx, options
 
   return {
     saved,
+    unschedulable_saved: unschedulableSaved,
     moved,
-    repeated,
-    unschedulable: plan.unschedulable,
-    fixedConflicts: plan.fixedConflicts,
-    validation: plan.validation,
+    repeated: staged.repeated,
+    unschedulable: staged.unschedulable,
+    fixedConflicts: staged.fixedConflicts,
+    validation: staged.validation,
   }
 }
 
@@ -1430,7 +1704,7 @@ export async function runCronosRepairJS(
   allItems,
   disruptionItem,
   tzCtx,
-  { wakeTime = null, sleepTime = null, unavailableWindows = null, preferredPeriod = null, autoApply = true, notify = true, horizonDays = 7 } = {}
+  { wakeTime = null, sleepTime = null, unavailableWindows = null, preferredPeriod = null, autoApply = true, notify = true, horizonDays = 14, triggerContext = null, idempotencyKey = null } = {}
 ) {
   const meta = supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {}
   const userPrefs = {
@@ -1446,6 +1720,7 @@ export async function runCronosRepairJS(
     userPrefs,
     tzCtx,
     horizonDays,
+    triggerContext,
   })
 
   if (autoApply && (result.changes.length > 0 || result.inserts.length > 0)) {
@@ -1466,7 +1741,15 @@ export async function runCronosRepairJS(
           ...(c.is_split ? { title: c.title } : {}),
           start_time: c.new_start,
           end_time: c.new_end,
-          status: 'rescheduled',
+          status: c.status || (c.unschedulable ? 'unschedulable' : 'rescheduled'),
+          duration_minutes: c.duration_minutes,
+          original_duration_minutes: c.original_duration_minutes,
+          remaining_duration_minutes: c.remaining_duration_minutes,
+          splittable: c.splittable,
+          depends_on: c.depends_on,
+          preferred_period: c.preferred_period,
+          split_group_id: c.split_group_id,
+          parent_task_id: c.parent_task_id,
           completion_note: c.reason,
         }),
       }))
@@ -1477,6 +1760,8 @@ export async function runCronosRepairJS(
       inserts,
       updates,
       deletes: [],
+      lockKey: `user:${userId}`,
+      idempotencyKey,
     })
   }
 
@@ -1526,7 +1811,7 @@ export async function runCronosRepairJS(
   }
 }
 
-function hasAnyOverlapJS(items = []) {
+export function hasAnyOverlapJS(items = []) {
   const timed = items
     .filter((it) => it && it.status !== 'cancelled' && it.status !== 'unschedulable' && it.start_time && it.end_time)
     .map((it) => ({ s: parseIsoMs(it.start_time), e: parseIsoMs(it.end_time), it }))
@@ -1541,16 +1826,19 @@ function hasAnyOverlapJS(items = []) {
 }
 
 /**
- * Single Unified Authoritative Conversational Turn (Used identically by Text Chat & Voice Commands)
+ * Single Unified Authoritative Conversational Turn (Used identically by Text Chat & Voice Commands).
+ * Stages all operations + new tasks -> runs Cronos adaptive recovery -> validates COMPLETE resulting schedule
+ * -> commits ALL inserts/updates/deletes in ONE PostgreSQL transaction via `applyScheduleMutationsAtomicJS`.
  */
 export async function processScheduleChatTurnJS(
   supabase,
   userId,
   { message, history = [], tzCtx, idempotencyKey = null, source = 'chat' }
 ) {
-  return withUserLockJS(userId, idempotencyKey, async () => {
+  return withUserLockJS(supabase, userId, idempotencyKey, async () => {
     const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
     const promptItems = deduplicateScheduleItems(rawItems, tzCtx.offsetMinutes)
+    const userPrefs = supabase ? await getUserMeta(supabase, userId).catch(() => ({})) : {}
 
     const prompt = buildChatAgentPrompt(tzCtx, promptItems, message, history)
     const parsed = await callGemini({
@@ -1559,59 +1847,223 @@ export async function processScheduleChatTurnJS(
       perModelTimeoutMs: 18000,
     })
 
+    // STAGE 1: Stage schedule operations purely in memory (zero DB mutations yet)
     const operations = Array.isArray(parsed?.operations) ? parsed.operations : []
-    const {
-      updatedTasks,
-      cancelledTasks,
-      completedTasks,
-    } = await executeScheduleOperations(supabase, userId, operations, rawItems, tzCtx)
+    const stagedOps = stageScheduleOperations(operations, rawItems, tzCtx, userPrefs)
 
     const handledTitles = new Set(
-      [...updatedTasks, ...completedTasks].map((t) => (t.title || '').trim().toLowerCase())
+      [...stagedOps.updatedTasks, ...stagedOps.completedTasks].map((t) => (t.title || '').trim().toLowerCase())
     )
     const rawNewTasks = (Array.isArray(parsed?.tasks) ? parsed.tasks : []).filter(
       (t) => !handledTitles.has((t?.title || '').trim().toLowerCase())
     )
 
-    const {
-      saved: savedTasks,
-      moved: movedTasks,
-      repeated: repeatedTasks,
-      unschedulable: unschedulableTasks,
-      fixedConflicts,
-      validation: saveValidation,
-    } = await saveExtractedTasks(supabase, userId, rawNewTasks, tzCtx)
+    // STAGE 2: Stage new tasks cleanly against post-op working schedule
+    const stagedAdd = stageExtractedTasksJS({
+      existingItems: stagedOps.workingItems,
+      tasks: rawNewTasks,
+      userPrefs,
+      tzCtx,
+    })
 
-    // Run Cronos Adaptive Day Repair if any new/updated item collides OR fixed disruption added OR repair requested
+    // STAGE 3: Run Cronos Adaptive Recovery in memory if triggered (new commitment, overlap, delay, cancellation, early completion, deadline change, unschedulable recovery, or user ask)
     let cronosRepair = null
-    const latestItems = await fetchRawActiveScheduleItems(supabase, userId)
-    const candidateDisruption =
-      [...savedTasks, ...updatedTasks].find((st) => isFixedCommitmentJS(st)) ||
-      hasAnyOverlapJS(latestItems)
+    const workingPostAdd = stagedAdd.workingAfterAdd
+    const newFixedItem = workingPostAdd.find(
+      (it) => String(it.id || '').startsWith('staged-new-') && isFixedCommitmentJS(it)
+    )
+    const updatedFixedOrDelayed = stagedOps.updatedTasks.find(
+      (it) => isFixedCommitmentJS(it) || stagedOps.triggers.delayedItems.includes(it.id)
+    )
+    const overlapCandidate = hasAnyOverlapJS(workingPostAdd)
+    const hasDeadlineViolation = workingPostAdd.some(
+      (it) => !isFixedCommitmentJS(it) && it.status !== 'unschedulable' && it.end_time && it.deadline && new Date(it.end_time) > new Date(it.deadline)
+    )
+    const shouldRecoverUnsched =
+      (stagedOps.triggers.hasCancellation || stagedOps.triggers.hasEarlyCompletion || stagedOps.triggers.hasDeadlineChange) &&
+      workingPostAdd.some((it) => it.status === 'unschedulable')
+
+    let triggerType = null
+    if (stagedOps.triggers.hasDelay) triggerType = 'delay'
+    else if (stagedOps.triggers.hasDeadlineChange || hasDeadlineViolation) triggerType = 'deadline_change'
+    else if (stagedOps.triggers.hasEarlyCompletion) triggerType = 'early_completion'
+    else if (stagedOps.triggers.hasCancellation) triggerType = 'cancellation'
+    else if (newFixedItem || updatedFixedOrDelayed || overlapCandidate) triggerType = 'new_commitment'
 
     if (
-      candidateDisruption ||
+      triggerType ||
+      shouldRecoverUnsched ||
       /\b(repair|conflict|overlap|rebalance|fix\s+(?:my\s+)?(?:day|schedule)|adaptive)\b/i.test(message)
     ) {
-      const rep = await runCronosRepairJS(supabase, userId, latestItems, candidateDisruption || null, tzCtx, {
-        autoApply: true,
-        notify: true,
+      const rep = runCronosAdaptiveRepairJS({
+        allItems: workingPostAdd,
+        disruptionItem: newFixedItem || updatedFixedOrDelayed || overlapCandidate || null,
+        userPrefs: {
+          wake_time: userPrefs.wake_time || '06:00',
+          sleep_time: userPrefs.sleep_time || '23:00',
+          unavailable_windows: userPrefs.unavailable_windows || [],
+          preferred_period: userPrefs.preferred_period || null,
+        },
+        tzCtx,
+        horizonDays: 14,
+        triggerContext: {
+          type: triggerType || 'manual_reschedule',
+          freedWindow: stagedOps.triggers.freedWindows[0] || null,
+        },
       })
-      if (rep && (rep.repaired || rep.fixed_conflicts?.length > 0 || rep.unschedulable_tasks?.length > 0)) {
+      if (rep && (rep.repaired || rep.fixed_conflicts?.length > 0 || rep.unschedulable_tasks?.length > 0 || rep.validation?.errors?.length > 0)) {
         cronosRepair = rep
       }
     }
 
-    const allDisplayTasks = [...updatedTasks, ...completedTasks, ...savedTasks, ...movedTasks]
-    const displayCancelled = deduplicateScheduleItems(cancelledTasks, tzCtx.offsetMinutes)
-    const allFixedConflicts = cronosRepair?.fixed_conflicts?.length ? cronosRepair.fixed_conflicts : fixedConflicts
+    // STAGE 4: Merge final staged writes and validate COMPLETE resulting schedule BEFORE touching Postgres!
+    const finalInserts = [...stagedAdd.dbInserts]
+    const finalUpdatesMap = new Map(stagedOps.stagedUpdates)
+    for (const u of stagedAdd.dbUpdates) {
+      const prev = finalUpdatesMap.get(u.id) || {}
+      finalUpdatesMap.set(u.id, { ...prev, ...u.patch })
+    }
+
+    if (cronosRepair) {
+      if (cronosRepair.validation && cronosRepair.validation.flex_valid === false) {
+        throw new Error(
+          `Complete schedule validation failed before commit: ${(cronosRepair.validation.errors || []).join('; ')}`
+        )
+      }
+      for (const c of cronosRepair.changes || []) {
+        const tid = String(c.task_id || '')
+        if (!tid) continue
+        const patch = toDbSchedulePatch({
+          ...(c.is_split ? { title: c.title } : {}),
+          start_time: c.new_start,
+          end_time: c.new_end,
+          status: c.status || (c.unschedulable ? 'unschedulable' : 'rescheduled'),
+          duration_minutes: c.duration_minutes,
+          original_duration_minutes: c.original_duration_minutes,
+          remaining_duration_minutes: c.remaining_duration_minutes,
+          splittable: c.splittable,
+          depends_on: c.depends_on,
+          preferred_period: c.preferred_period,
+          split_group_id: c.split_group_id,
+          parent_task_id: c.parent_task_id,
+          completion_note: c.reason,
+        })
+        if (tid.startsWith('staged-new-')) {
+          const idx = Number(tid.slice('staged-new-'.length))
+          if (finalInserts[idx]) finalInserts[idx] = { ...finalInserts[idx], ...patch }
+        } else if (tid.startsWith('staged-unsched-')) {
+          const idx = stagedAdd.placedCount + Number(tid.slice('staged-unsched-'.length))
+          if (finalInserts[idx]) finalInserts[idx] = { ...finalInserts[idx], ...patch }
+        } else {
+          const prev = finalUpdatesMap.get(tid) || {}
+          finalUpdatesMap.set(tid, { ...prev, ...patch })
+        }
+      }
+      for (const ins of cronosRepair.inserts || []) {
+        finalInserts.push(toDbScheduleRow(ins, userId))
+      }
+    }
+
+    // Independent whole-schedule sanity check across all surviving staged flex + fixed items
+    const survivingExisting = rawItems
+      .filter((it) => !stagedOps.deleteIds.includes(it.id))
+      .map((it) => {
+        const upd = finalUpdatesMap.get(it.id)
+        return upd ? { ...it, ...upd } : it
+      })
+      .filter((it) => it.status !== 'cancelled' && it.status !== 'completed')
+    const allFinalActive = [...survivingExisting, ...finalInserts]
+    const finalFlexPlan = allFinalActive
+      .filter((it) => !isFixedCommitmentJS(it))
+      .map((it) => ({ ...it, task_id: it.id || it.title, split_group_id: it.split_group_id || it.id || it.title }))
+    const finalFixed = allFinalActive.filter((it) => isFixedCommitmentJS(it))
+    const finalValidation = validatePlanJS(finalFlexPlan, finalFixed, buildWorkingWindowsJS({
+      startDateStr: tzCtx.localDateStr,
+      horizonDays: 30,
+      wakeTime: userPrefs.wake_time || '06:00',
+      sleepTime: userPrefs.sleep_time || '23:00',
+      unavailableWindows: userPrefs.unavailable_windows || [],
+      tzCtx,
+    }), { checkFixedInternal: true })
+
+    if (finalValidation.flex_valid === false && (stagedOps.updatedTasks.length > 0 || finalInserts.length > 0 || cronosRepair?.repaired)) {
+      throw new Error(`Refused to save invalid schedule: ${finalValidation.errors.join('; ')}`)
+    }
+
+    // STAGE 5: Single Atomic PostgreSQL Transaction Commit
+    let savedTasks = []
+    let unschedulableSaved = []
+    let movedOrUpdatedPersisted = []
+    const finalUpdates = [...finalUpdatesMap.entries()].map(([id, patch]) => ({ id, patch }))
+
+    if (finalInserts.length > 0 || finalUpdates.length > 0 || stagedOps.deleteIds.length > 0) {
+      const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+        inserts: finalInserts,
+        updates: finalUpdates,
+        deletes: stagedOps.deleteIds,
+        lockKey: `user:${userId}`,
+      })
+      const scheduledSlice = mut.inserted.slice(0, stagedAdd.placedCount)
+      const extraSlice = mut.inserted.slice(stagedAdd.placedCount)
+      savedTasks = scheduledSlice.map((row, idx) =>
+        enrichScheduleItem({
+          ...row,
+          movability: stagedAdd.placedItemsMeta[idx]?.movability,
+          transition_reason: stagedAdd.placedItemsMeta[idx]?.transition_reason || null,
+          is_split_part: stagedAdd.placedItemsMeta[idx]?.is_split_part || false,
+        })
+      )
+      unschedulableSaved = extraSlice.filter((r) => r.status === 'unschedulable').map(enrichScheduleItem)
+      const splitInsertsSaved = extraSlice.filter((r) => r.status !== 'unschedulable').map(enrichScheduleItem)
+      savedTasks = [...savedTasks, ...splitInsertsSaved]
+      movedOrUpdatedPersisted = mut.updated.map(enrichScheduleItem)
+    }
+
+    if (supabase && cronosRepair?.repaired) {
+      try {
+        const prevIds = Array.isArray(userPrefs.rescheduled_task_ids) ? userPrefs.rescheduled_task_ids : []
+        const newIds = [...new Set([...(cronosRepair.changes || []).map((c) => c.task_id).filter(Boolean), ...prevIds])].slice(0, 100)
+        const prevRepairs = Array.isArray(userPrefs.repair_logs) ? userPrefs.repair_logs : []
+        await updateUserMeta(supabase, userId, {
+          rescheduled_task_ids: newIds,
+          repair_logs: [
+            {
+              id: `repair-${Date.now()}`,
+              disruption_title: cronosRepair.disruption?.title || 'Schedule Recovery',
+              explanation: cronosRepair.explanation,
+              changes: cronosRepair.changes,
+              unschedulable_tasks: cronosRepair.unschedulable_tasks,
+              fixed_conflicts: cronosRepair.fixed_conflicts,
+              created_at: new Date().toISOString(),
+            },
+            ...prevRepairs,
+          ].slice(0, 25),
+        })
+        await notifyUserJS(supabase, userId, {
+          title: `Schedule Repaired: ${cronosRepair.disruption?.title || 'Schedule Update'}`,
+          body: cronosRepair.explanation,
+          eventType: 'cronos_repair',
+        })
+      } catch {}
+    }
+
+    const updatedTasks = stagedOps.updatedTasks.map((ut) => movedOrUpdatedPersisted.find((m) => m.id === ut.id) || ut)
+    const completedTasks = stagedOps.completedTasks.map((ct) => movedOrUpdatedPersisted.find((m) => m.id === ct.id) || ct)
+    const movedTasks = movedOrUpdatedPersisted.filter(
+      (m) => m.status === 'rescheduled' && !updatedTasks.some((u) => u.id === m.id)
+    )
+    const repeatedTasks = stagedAdd.repeated
+    const displayCancelled = deduplicateScheduleItems(stagedOps.cancelledTasks, tzCtx.offsetMinutes)
+    const allFixedConflicts = cronosRepair?.fixed_conflicts?.length ? cronosRepair.fixed_conflicts : stagedAdd.fixedConflicts
     const allUnschedulable = [
-      ...unschedulableTasks.map((u) => ({ title: u.task?.title || u.title, reason: u.reason, required_minutes: u.required_minutes })),
+      ...stagedAdd.unschedulable.map((u) => ({ title: u.task?.title || u.title, reason: u.reason, required_minutes: u.required_minutes })),
       ...(cronosRepair?.unschedulable_tasks || []),
     ]
 
+    const allDisplayTasks = [...updatedTasks, ...completedTasks, ...savedTasks, ...movedTasks]
+
     let replyMessage = parsed?.message || ''
-    if (movedTasks.length > 0) {
+    if (movedTasks.length > 0 && !cronosRepair?.repaired) {
       const moveNote = movedTasks.map((m) => `Rebalanced '${m.title}' to accommodate priority deadline.`).join(' ')
       replyMessage = `${replyMessage ? replyMessage + '\n\n' : ''}${moveNote}`
     }
@@ -1619,7 +2071,7 @@ export async function processScheduleChatTurnJS(
       replyMessage = `${replyMessage ? replyMessage + '\n\n' : ''}${cronosRepair.explanation}`
     }
     if (allUnschedulable.length > 0) {
-      const unschedText = allUnschedulable.map((u) => `⚠️ Could not schedule '${u.title}': ${u.reason}`).join('\n')
+      const unschedText = allUnschedulable.map((u) => `⚠️ Could not schedule '${u.title}' (saved as recoverable unschedulable): ${u.reason}`).join('\n')
       replyMessage = `${replyMessage ? replyMessage + '\n\n' : ''}${unschedText}`
     }
     if (allFixedConflicts.length > 0 && !cronosRepair?.explanation) {
@@ -1628,12 +2080,12 @@ export async function processScheduleChatTurnJS(
     }
 
     let action = 'chat'
-    if (displayCancelled.length > 0 && updatedTasks.length === 0 && savedTasks.length === 0) {
+    if (displayCancelled.length > 0 && updatedTasks.length === 0 && savedTasks.length === 0 && !cronosRepair?.repaired) {
       action = 'schedule_cleared'
       if (!replyMessage) replyMessage = `Removed ${displayCancelled.length} item(s) from your schedule.`
-    } else if (updatedTasks.length > 0 || completedTasks.length > 0) {
+    } else if (updatedTasks.length > 0 || completedTasks.length > 0 || cronosRepair?.repaired) {
       action = 'schedule_updated'
-      if (!replyMessage) replyMessage = `Updated ${updatedTasks.length + completedTasks.length} item(s) on your schedule.`
+      if (!replyMessage) replyMessage = `Updated schedule (${updatedTasks.length + completedTasks.length} item(s)).`
     } else if (savedTasks.length === 0 && repeatedTasks.length > 0 && allUnschedulable.length === 0) {
       const list = repeatedTasks.map((t) => `• ${t.title}`).join('\n')
       replyMessage = `🔁 Repeated task${repeatedTasks.length > 1 ? 's' : ''} — already on your schedule:\n${list}\n\nNo duplicate was added. Ask me if you want to reschedule or update ${repeatedTasks.length > 1 ? 'them' : 'it'}.`
@@ -1662,11 +2114,12 @@ export async function processScheduleChatTurnJS(
       tasks_moved: movedTasks,
       repeated_tasks: repeatedTasks,
       unschedulable_tasks: allUnschedulable,
+      unschedulable_saved: unschedulableSaved,
       fixed_conflicts: allFixedConflicts,
       tasks_cancelled: displayCancelled,
       operations_applied: operations.length,
       cronos_repair: cronosRepair,
-      validation: cronosRepair?.validation || saveValidation,
+      validation: cronosRepair?.validation || finalValidation,
       clarification_needed: parsed?.clarification_needed || null,
       schedule: finalItems,
     }

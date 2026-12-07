@@ -1,4 +1,4 @@
-import { setCors, resolveUserId, getSupabase } from '../_lib/chrona.js'
+import { setCors, resolveUserId, getSupabase, withUserLockJS, updateUserMeta } from '../_lib/chrona.js'
 
 export default async function handler(req, res) {
   setCors(res, 'POST, DELETE, OPTIONS')
@@ -12,16 +12,19 @@ export default async function handler(req, res) {
   if (!userId) return
   const supabase = getSupabase()
   if (supabase) {
-    const { error } = await supabase.from('schedule_items').delete().eq('user_id', userId)
-    if (error) {
-      const { error: updErr } = await supabase
-        .from('schedule_items')
-        .update({ status: 'cancelled' })
-        .eq('user_id', userId)
-      if (updErr) {
-        return res.status(500).json({ error: updErr.message, detail: updErr.message })
+    await withUserLockJS(supabase, userId, null, async () => {
+      const { error } = await supabase.from('schedule_items').delete().eq('user_id', userId)
+      if (error) {
+        const { error: updErr } = await supabase
+          .from('schedule_items')
+          .update({ status: 'cancelled' })
+          .eq('user_id', userId)
+        if (updErr) {
+          throw new Error(updErr.message)
+        }
       }
-    }
+      await updateUserMeta(supabase, userId, { task_sched_meta: {}, unschedulable_items: [] }).catch(() => {})
+    })
   }
 
   return res.status(200).json({ success: true, message: 'Schedule cleared' })

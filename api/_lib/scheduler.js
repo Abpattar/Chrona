@@ -232,6 +232,12 @@ export function validatePlanJS(
   const parsedPlan = []
 
   for (const it of plan || []) {
+    if (it.status === 'unschedulable') {
+      if (it.start || it.start_time || it.end || it.end_time) {
+        errors.push(`Unschedulable task '${it.title || it.id || 'unknown'}' still occupies an invalid slot`)
+      }
+      continue
+    }
     const start = parseIsoMs(it.start ?? it.start_time)
     const end = parseIsoMs(it.end ?? it.end_time)
     const label = it.title || it.task_id || it.id || 'unknown'
@@ -733,6 +739,11 @@ export function scheduleBatchEDFJS({
         start_time: new Date(slot.start).toISOString(),
         end_time: new Date(slot.end).toISOString(),
         duration_minutes: task._durMin,
+        original_duration_minutes: Number(task.original_duration_minutes || task._durMin),
+        remaining_duration_minutes: task._durMin,
+        splittable: isSplittableTaskJS(task),
+        depends_on: Array.isArray(task.depends_on) ? task.depends_on : (task.depends_on ? [task.depends_on] : []),
+        preferred_period: task.preferred_period || null,
         was_shifted_from_preferred: Boolean(task._prefStartMs && !Number.isNaN(task._prefStartMs) && Math.abs(slot.start - task._prefStartMs) > 60000),
       }
       placements.push(placed)
@@ -752,7 +763,7 @@ export function scheduleBatchEDFJS({
       tzCtx,
     })
     if (splitBlocks) {
-      const groupId = task.id || `split-${task._idx}-${Date.now()}`
+      const groupId = task.split_group_id || task.id || `split-${task._idx}-${Date.now()}`
       splitBlocks.forEach((blk, bIdx) => {
         const part = {
           ...task,
@@ -762,6 +773,11 @@ export function scheduleBatchEDFJS({
           start_time: new Date(blk.start).toISOString(),
           end_time: new Date(blk.end).toISOString(),
           duration_minutes: blk.duration_minutes,
+          original_duration_minutes: Number(task.original_duration_minutes || task._durMin),
+          remaining_duration_minutes: blk.duration_minutes,
+          splittable: true,
+          depends_on: Array.isArray(task.depends_on) ? task.depends_on : (task.depends_on ? [task.depends_on] : []),
+          preferred_period: task.preferred_period || null,
           is_split_part: true,
         }
         placements.push(part)
@@ -780,11 +796,25 @@ export function scheduleBatchEDFJS({
       occupied.map((o) => [parseIsoMs(o.start_time), parseIsoMs(o.end_time)])
     ).reduce((acc, [s, e]) => acc + Math.max(0, Math.floor((e - s) / 60000)), 0)
 
+    const reasonText = dlMs
+      ? `Insufficient free time before deadline (${task.deadline}): needs ${task._durMin}m${isSplittableTaskJS(task) ? '' : ' contiguous'}, ${freeBeforeDl}m available within waking hours.`
+      : `No conflict-free ${isSplittableTaskJS(task) ? '' : 'contiguous '}slot found within ${horizonDays}-day waking horizon (${wakeTime}–${sleepTime}).`
+
     unschedulable.push({
-      task,
-      reason: dlMs
-        ? `Insufficient free time before deadline (${task.deadline}): needs ${task._durMin}m${isSplittableTaskJS(task) ? '' : ' contiguous'}, ${freeBeforeDl}m available within waking hours.`
-        : `No conflict-free ${isSplittableTaskJS(task) ? '' : 'contiguous '}slot found within ${horizonDays}-day waking horizon (${wakeTime}–${sleepTime}).`,
+      task: {
+        ...task,
+        start_time: null,
+        end_time: null,
+        status: 'unschedulable',
+        duration_minutes: task._durMin,
+        original_duration_minutes: Number(task.original_duration_minutes || task._durMin),
+        remaining_duration_minutes: task._durMin,
+        splittable: isSplittableTaskJS(task),
+        depends_on: Array.isArray(task.depends_on) ? task.depends_on : (task.depends_on ? [task.depends_on] : []),
+        preferred_period: task.preferred_period || null,
+        completion_note: reasonText,
+      },
+      reason: reasonText,
       required_minutes: task._durMin,
       available_minutes_before_deadline: freeBeforeDl,
     })
@@ -829,7 +859,8 @@ export function runCronosAdaptiveRepairJS({
   disruptionItem = null,
   userPrefs = {},
   tzCtx,
-  horizonDays = 7,
+  horizonDays = 14,
+  triggerContext = null,
 }) {
   const wakeTime = userPrefs.wake_time || '06:00'
   const sleepTime = userPrefs.sleep_time || '23:00'
@@ -837,6 +868,9 @@ export function runCronosAdaptiveRepairJS({
   const offsetMin = tzCtx?.offsetMinutes ?? 330
   const nowMs = tzCtx?.now ? tzCtx.now.getTime() : Date.now()
 
+  const unschedulablePool = (allItems || []).filter(
+    (it) => it && it.status === 'unschedulable'
+  )
   const active = (allItems || []).filter(
     (it) => it && it.status !== 'cancelled' && it.status !== 'unschedulable' && !Number.isNaN(parseIsoMs(it.start_time)) && !Number.isNaN(parseIsoMs(it.end_time))
   )
@@ -855,7 +889,7 @@ export function runCronosAdaptiveRepairJS({
     disruptionItem = normalizedDis
   }
 
-  // Locate target disruption or first conflicting pair
+  // Locate target disruption, first overlapping pair, or deadline-violating flexible item
   let target = disruptionItem
   if (!target) {
     const sorted = [...active].sort((a, b) => parseIsoMs(a.start_time) - parseIsoMs(b.start_time))
@@ -870,11 +904,21 @@ export function runCronosAdaptiveRepairJS({
       }
     }
   }
+  if (!target) {
+    target = active.find((it) => {
+      if (isFixedCommitmentJS(it) || !it.deadline) return false
+      const endMs = parseIsoMs(it.end_time)
+      const dlMs = parseIsoMs(it.deadline)
+      return !Number.isNaN(endMs) && !Number.isNaN(dlMs) && endMs > dlMs
+    }) || null
+  }
 
-  const fixedAll = active.filter((it) => (target?.id && it.id === target.id) || isFixedCommitmentJS(it))
+  const fixedAll = active.filter((it) => (target?.id && it.id === target.id && isFixedCommitmentJS(target)) || isFixedCommitmentJS(it))
   const fixedConflicts = detectFixedConflictsJS(fixedAll)
 
-  if (!target) {
+  // Handle pure slot-recovery case (e.g. cancellation / early completion freed space for unschedulable tasks)
+  const recoveryOnly = !target && unschedulablePool.length > 0
+  if (!target && !recoveryOnly) {
     return {
       repaired: false,
       conflicts_detected: fixedConflicts.length,
@@ -882,38 +926,58 @@ export function runCronosAdaptiveRepairJS({
       affected_tasks: [],
       preserved_commitments: [],
       unschedulable_tasks: [],
+      recovered_tasks: [],
       changes: [],
       inserts: [],
-      validation: { valid: fixedConflicts.length === 0, errors: fixedConflicts.map((c) => c.message), fixed_conflicts: fixedConflicts },
+      validation: { valid: fixedConflicts.length === 0, flex_valid: true, errors: fixedConflicts.map((c) => c.message), fixed_conflicts: fixedConflicts },
       explanation: fixedConflicts.length > 0 ? fixedConflicts.map((c) => c.message).join(' ') : 'No schedule conflicts or disruptions detected.',
     }
   }
 
-  const targetDayStr = localDateStrFromMs(parseIsoMs(target.start_time), offsetMin)
+  const targetDayStr = target
+    ? localDateStrFromMs(parseIsoMs(target.start_time), offsetMin)
+    : (tzCtx?.localDateStr || localDateStrFromMs(nowMs, offsetMin))
   const dayItems = active.filter((it) => localDateStrFromMs(parseIsoMs(it.start_time), offsetMin) === targetDayStr)
 
   const preserved = []
   const flexibleDay = []
   for (const it of dayItems) {
-    if ((target.id && it.id === target.id) || isFixedCommitmentJS(it)) preserved.push(it)
-    else flexibleDay.push(it)
+    if ((target?.id && it.id === target.id && (isFixedCommitmentJS(target) || triggerContext?.type === 'delay')) || isFixedCommitmentJS(it)) {
+      preserved.push(it)
+    } else {
+      flexibleDay.push(it)
+    }
   }
 
   // Also include multi-day non-conflicting fixed items when computing recovery horizon
   const allFixedOtherDays = active.filter((it) => isFixedCommitmentJS(it) && localDateStrFromMs(parseIsoMs(it.start_time), offsetMin) !== targetDayStr)
   const allPreserved = [...preserved, ...allFixedOtherDays]
 
-  // Partition flexible tasks into directly affected vs cleanly unaffected
+  // Partition flexible tasks into directly affected (overlapping OR deadline-violating) vs cleanly unaffected
   const affected = []
   const cleanFlexDay = []
   for (const ft of flexibleDay) {
     const fs = parseIsoMs(ft.start_time), fe = parseIsoMs(ft.end_time)
     const clashes = preserved.filter((p) => fs < parseIsoMs(p.end_time) && fe > parseIsoMs(p.start_time))
+    const dlMs = parseIsoMs(ft.deadline)
+    const missedDl = !Number.isNaN(dlMs) && fe > dlMs
     if (clashes.length > 0) {
       affected.push({ task: ft, clashes })
+    } else if (missedDl) {
+      affected.push({ task: ft, clashes: [{ title: `Tightened deadline (${ft.deadline})` }] })
     } else {
       cleanFlexDay.push(ft)
     }
+  }
+
+  // Also check any cross-day active flexible tasks that now violate a deadline
+  const crossDayViolators = active.filter((it) => {
+    if (isFixedCommitmentJS(it) || localDateStrFromMs(parseIsoMs(it.start_time), offsetMin) === targetDayStr) return false
+    const fe = parseIsoMs(it.end_time), dlMs = parseIsoMs(it.deadline)
+    return !Number.isNaN(dlMs) && fe > dlMs
+  })
+  for (const cv of crossDayViolators) {
+    affected.push({ task: cv, clashes: [{ title: `Tightened deadline (${cv.deadline})` }] })
   }
 
   // Also check flex-vs-flex overlaps among cleanFlexDay
@@ -944,7 +1008,13 @@ export function runCronosAdaptiveRepairJS({
       display: `${fmtTime(parseIsoMs(p.start_time))}–${fmtTime(parseIsoMs(p.end_time))}`,
     }))
 
-  if (affected.length === 0) {
+  // Add recoverable unschedulable tasks into recovery queue when slots may be open
+  const canRecoverUnschedulable =
+    unschedulablePool.length > 0 &&
+    (recoveryOnly ||
+      ['cancellation', 'early_completion', 'deadline_change', 'manual_reschedule'].includes(triggerContext?.type))
+
+  if (affected.length === 0 && !canRecoverUnschedulable) {
     return {
       repaired: false,
       conflicts_detected: fixedConflicts.length,
@@ -952,9 +1022,10 @@ export function runCronosAdaptiveRepairJS({
       affected_tasks: [],
       preserved_commitments: preservedSummary,
       unschedulable_tasks: [],
+      recovered_tasks: [],
       changes: [],
       inserts: [],
-      validation: { valid: fixedConflicts.length === 0, errors: fixedConflicts.map((c) => c.message), fixed_conflicts: fixedConflicts },
+      validation: { valid: fixedConflicts.length === 0, flex_valid: true, errors: fixedConflicts.map((c) => c.message), fixed_conflicts: fixedConflicts },
       explanation: fixedConflicts.length > 0
         ? `${fixedConflicts.map((c) => c.message).join(' ')} Preserved existing fixed commitments without altering unaffected tasks.`
         : `Detected '${target.title}' with no overlapping flexible tasks.`,
@@ -964,7 +1035,7 @@ export function runCronosAdaptiveRepairJS({
   // Build working windows starting on targetDayStr (so recovery works symmetrically in past/future scenario tests too)
   const [wh, wm] = parseHhMm(wakeTime, [6, 0])
   const dayStartMs = new Date(`${targetDayStr}T${String(wh).padStart(2, '0')}:${String(wm).padStart(2, '0')}:00${tzCtx.offsetStr}`).getTime()
-  const refMs = Math.max(dayStartMs, parseIsoMs(target.start_time))
+  const refMs = Math.max(dayStartMs, target ? parseIsoMs(target.start_time) : nowMs)
   const workingWindows = buildWorkingWindowsJS({
     startDateStr: targetDayStr,
     horizonDays,
@@ -972,12 +1043,13 @@ export function runCronosAdaptiveRepairJS({
     sleepTime,
     unavailableWindows,
     tzCtx,
-    minStartMs: dayStartMs,
+    minStartMs: triggerContext?.freedWindow?.start ? Math.max(dayStartMs, parseIsoMs(triggerContext.freedWindow.start)) : dayStartMs,
   })
   const futureWindows = workingWindows
 
+  const violatorIds = new Set(crossDayViolators.map((v) => v.id).filter(Boolean))
   const otherDayFlex = active.filter(
-    (it) => !isFixedCommitmentJS(it) && localDateStrFromMs(parseIsoMs(it.start_time), offsetMin) !== targetDayStr
+    (it) => !isFixedCommitmentJS(it) && localDateStrFromMs(parseIsoMs(it.start_time), offsetMin) !== targetDayStr && !violatorIds.has(it.id)
   )
   let occupiedRunning = [...allPreserved, ...finalCleanFlexDay, ...otherDayFlex]
 
@@ -1022,18 +1094,30 @@ export function runCronosAdaptiveRepairJS({
     const origS = parseIsoMs(task.start_time)
     const origE = parseIsoMs(task.end_time)
     const dlMs = task._deadlineMs
-    expectedDurations[String(task.id || task.title)] = durMin
+    expectedDurations[String(task.split_group_id || task.id || task.title)] = durMin
 
-    // Remove the task's own old entry if somehow present
+    let earliestAllowed = dayStartMs
+    const deps = Array.isArray(task.depends_on) ? task.depends_on : (task.depends_on ? [task.depends_on] : [])
+    for (const d of deps) {
+      const k = String(d).trim().toLowerCase()
+      const hit = occupiedRunning.find(
+        (x) => (x.id && String(x.id).toLowerCase() === k) || String(x.title || '').trim().toLowerCase() === k
+      )
+      if (hit?.end_time) {
+        const depEnd = parseIsoMs(hit.end_time)
+        if (!Number.isNaN(depEnd)) earliestAllowed = Math.max(earliestAllowed, depEnd + requiredGapMinutesBetween(hit, task) * 60000)
+      }
+    }
+
     const occWithoutSelf = occupiedRunning.filter((o) => !o.id || !task.id || o.id !== task.id)
     let slot = findBestWindowForDuration({
       durMin,
       workingWindows: futureWindows,
       occupied: occWithoutSelf,
-      earliestMs: dayStartMs,
+      earliestMs: earliestAllowed,
       deadlineMs: dlMs,
       preferStartMs: origS,
-      prefPeriod: userPrefs.preferred_period || null,
+      prefPeriod: task.preferred_period || userPrefs.preferred_period || null,
       tzCtx,
       taskObj: task,
     })
@@ -1093,7 +1177,9 @@ export function runCronosAdaptiveRepairJS({
     }
 
     const clashNames = clashes.map((c) => c.title).join(', ')
-    const oldDisp = `${fmtTime(origS)}–${fmtTime(origE)}`
+    const oldDisp = Number.isNaN(origS) ? 'Unscheduled' : `${fmtTime(origS)}–${fmtTime(origE)}`
+    const origDurMeta = Number(task.original_duration_minutes || durMin)
+    const depsMeta = Array.isArray(task.depends_on) ? task.depends_on : (task.depends_on ? [task.depends_on] : [])
 
     if (slot) {
       const newS = new Date(slot.start).toISOString()
@@ -1101,10 +1187,25 @@ export function runCronosAdaptiveRepairJS({
       const newDisp = `${fmtTime(slot.start)}–${fmtTime(slot.end)}`
       const newDay = localDateStrFromMs(slot.start, offsetMin)
       const dayTag = newDay !== targetDayStr ? ` (${newDay})` : ''
-      const reason = `Moved '${task.title}' from ${oldDisp} to ${newDisp}${dayTag} due to conflict with '${clashNames}'. Priority P${prio} (urgency ${urgency}).`
+      const reason = `Moved '${task.title}' from ${oldDisp} to ${newDisp}${dayTag} due to '${clashNames}'. Priority P${prio} (urgency ${urgency}).`
 
       if (!displacedInStep) {
-        occupiedRunning = [...occWithoutSelf, { ...task, start_time: newS, end_time: newE, duration_minutes: durMin, status: 'rescheduled', priority: prio }]
+        occupiedRunning = [
+          ...occWithoutSelf,
+          {
+            ...task,
+            start_time: newS,
+            end_time: newE,
+            duration_minutes: durMin,
+            original_duration_minutes: origDurMeta,
+            remaining_duration_minutes: durMin,
+            splittable: isSplittableTaskJS(task),
+            depends_on: depsMeta,
+            preferred_period: task.preferred_period || null,
+            status: 'rescheduled',
+            priority: prio,
+          },
+        ]
       }
       occupiedRunning = occupiedRunning.filter((item, index, arr) => !item.id || arr.findIndex((x) => x.id === item.id) === index)
 
@@ -1116,6 +1217,15 @@ export function runCronosAdaptiveRepairJS({
         old_end: task.end_time,
         new_start: newS,
         new_end: newE,
+        status: 'rescheduled',
+        duration_minutes: durMin,
+        original_duration_minutes: origDurMeta,
+        remaining_duration_minutes: durMin,
+        splittable: isSplittableTaskJS(task),
+        depends_on: depsMeta,
+        preferred_period: task.preferred_period || null,
+        split_group_id: task.split_group_id || null,
+        parent_task_id: task.parent_task_id || null,
         old_display: oldDisp,
         new_display: `${newDisp}${dayTag}`,
         priority: prio,
@@ -1131,32 +1241,53 @@ export function runCronosAdaptiveRepairJS({
       task,
       workingWindows: futureWindows,
       occupied: occWithoutSelf,
-      earliestMs: dayStartMs,
+      earliestMs: earliestAllowed,
       deadlineMs: dlMs,
       tzCtx,
     })
     if (splitBlocks) {
       const first = splitBlocks[0]
       const rest = splitBlocks.slice(1)
-      const firstReason = `Split '${task.title}' (${durMin}m) into ${splitBlocks.length} blocks due to '${clashNames}'. Part 1/2 scheduled ${fmtTime(first.start)}–${fmtTime(first.end)}.`
+      const groupId = String(task.split_group_id || task.id || `split-${task.title}`)
+      const firstReason = `Split '${task.title}' (${durMin}m) into ${splitBlocks.length} blocks due to '${clashNames}'. Part 1/${splitBlocks.length} scheduled ${fmtTime(first.start)}–${fmtTime(first.end)}.`
       changes.push({
         task_id: task.id,
         title: `${task.title} (Part 1/${splitBlocks.length})`,
         original_title: task.title,
         is_split: true,
+        status: 'rescheduled',
         conflicted_with: clashes.map((c) => c.title),
         old_start: task.start_time,
         old_end: task.end_time,
         new_start: new Date(first.start).toISOString(),
         new_end: new Date(first.end).toISOString(),
         duration_minutes: first.duration_minutes,
+        original_duration_minutes: origDurMeta,
+        remaining_duration_minutes: first.duration_minutes,
+        splittable: true,
+        depends_on: depsMeta,
+        preferred_period: task.preferred_period || null,
+        split_group_id: groupId,
+        parent_task_id: groupId,
         old_display: oldDisp,
         new_display: splitBlocks.map((b) => `${fmtTime(b.start)}–${fmtTime(b.end)}`).join(' + '),
         priority: prio,
         urgency_score: urgency,
+        deadline: task.deadline || null,
         reason: firstReason,
       })
-      occupiedRunning.push({ ...task, id: task.id, title: `${task.title} (Part 1/${splitBlocks.length})`, split_group_id: String(task.id || task.title), start_time: new Date(first.start).toISOString(), end_time: new Date(first.end).toISOString(), duration_minutes: first.duration_minutes })
+      occupiedRunning.push({
+        ...task,
+        id: task.id,
+        title: `${task.title} (Part 1/${splitBlocks.length})`,
+        split_group_id: groupId,
+        parent_task_id: groupId,
+        start_time: new Date(first.start).toISOString(),
+        end_time: new Date(first.end).toISOString(),
+        duration_minutes: first.duration_minutes,
+        original_duration_minutes: origDurMeta,
+        remaining_duration_minutes: first.duration_minutes,
+      })
       rest.forEach((blk, idx) => {
         const partTitle = `${task.title} (Part ${idx + 2}/${splitBlocks.length})`
         const ins = {
@@ -1169,7 +1300,13 @@ export function runCronosAdaptiveRepairJS({
           flexibility: true,
           status: 'rescheduled',
           duration_minutes: blk.duration_minutes,
-          split_group_id: String(task.id || task.title),
+          original_duration_minutes: origDurMeta,
+          remaining_duration_minutes: blk.duration_minutes,
+          splittable: true,
+          depends_on: depsMeta,
+          preferred_period: task.preferred_period || null,
+          split_group_id: groupId,
+          parent_task_id: groupId,
           completion_note: `Split part ${idx + 2}/${splitBlocks.length} of '${task.title}'`,
         }
         inserts.push(ins)
@@ -1178,16 +1315,110 @@ export function runCronosAdaptiveRepairJS({
       continue
     }
 
-    // Cannot accommodate without breaking sleep hours, fixed items, or deadlines!
+    // Clear invalid conflicting/missed-deadline time slot while keeping task recoverable!
+    const reasonText = dlMs
+      ? `Could not place '${task.title}' (${durMin}m) before its deadline without violating fixed commitments or sleeping hours (${sleepTime}–${wakeTime}).`
+      : `No conflict-free ${isSplittableTaskJS(task) ? '' : 'contiguous '}slot available for '${task.title}' (${durMin}m) within ${horizonDays}-day waking horizon (${wakeTime}–${sleepTime}).`
+
+    occupiedRunning = occWithoutSelf
+    if (task.id) {
+      changes.push({
+        task_id: task.id,
+        title: task.title,
+        unschedulable: true,
+        conflicted_with: clashes.map((c) => c.title),
+        old_start: task.start_time,
+        old_end: task.end_time,
+        new_start: null,
+        new_end: null,
+        status: 'unschedulable',
+        duration_minutes: durMin,
+        original_duration_minutes: origDurMeta,
+        remaining_duration_minutes: durMin,
+        splittable: isSplittableTaskJS(task),
+        depends_on: depsMeta,
+        preferred_period: task.preferred_period || null,
+        split_group_id: task.split_group_id || null,
+        parent_task_id: task.parent_task_id || null,
+        old_display: oldDisp,
+        new_display: 'Unschedulable (recoverable)',
+        priority: prio,
+        urgency_score: urgency,
+        deadline: task.deadline || null,
+        reason: reasonText,
+      })
+    }
     unschedulableTasks.push({
       task_id: task.id,
       title: task.title,
       required_minutes: durMin,
       deadline: task.deadline || null,
-      reason: dlMs
-        ? `Could not place '${task.title}' (${durMin}m) before its deadline without violating fixed commitments or sleeping hours (${sleepTime}–${wakeTime}).`
-        : `No conflict-free ${isSplittableTaskJS(task) ? '' : 'contiguous '}slot available for '${task.title}' (${durMin}m) within ${horizonDays}-day waking horizon (${wakeTime}–${sleepTime}).`,
+      reason: reasonText,
     })
+  }
+
+  // Recover previously unschedulable tasks if freed windows or headroom now allow placement
+  const recoveredTasks = []
+  if (canRecoverUnschedulable) {
+    const sortedUnsched = [...unschedulablePool].sort((a, b) => {
+      const ad = parseIsoMs(a.deadline) || Infinity
+      const bd = parseIsoMs(b.deadline) || Infinity
+      if (ad !== bd) return ad - bd
+      return Number(a.priority || 3) - Number(b.priority || 3)
+    })
+    for (const ut of sortedUnsched) {
+      const uDur = Math.max(15, Number(ut.remaining_duration_minutes || ut.duration_minutes) || 60)
+      const uDlRaw = parseIsoMs(ut.deadline)
+      const uDl = Number.isNaN(uDlRaw) ? null : uDlRaw
+      const uSlot = findBestWindowForDuration({
+        durMin: uDur,
+        workingWindows: futureWindows,
+        occupied: occupiedRunning,
+        earliestMs: dayStartMs,
+        deadlineMs: uDl,
+        preferStartMs: null,
+        prefPeriod: ut.preferred_period || userPrefs.preferred_period || null,
+        tzCtx,
+        taskObj: ut,
+      })
+      if (uSlot) {
+        const recS = new Date(uSlot.start).toISOString()
+        const recE = new Date(uSlot.end).toISOString()
+        const recDisp = `${fmtTime(uSlot.start)}–${fmtTime(uSlot.end)} (${localDateStrFromMs(uSlot.start, offsetMin)})`
+        const reason = `Recovered unschedulable task '${ut.title}' into newly opened slot ${recDisp}.`
+        occupiedRunning.push({
+          ...ut,
+          start_time: recS,
+          end_time: recE,
+          duration_minutes: uDur,
+          remaining_duration_minutes: uDur,
+          status: 'rescheduled',
+        })
+        changes.push({
+          task_id: ut.id,
+          title: ut.title,
+          recovered: true,
+          conflicted_with: [],
+          old_start: null,
+          old_end: null,
+          new_start: recS,
+          new_end: recE,
+          status: 'rescheduled',
+          duration_minutes: uDur,
+          original_duration_minutes: Number(ut.original_duration_minutes || uDur),
+          remaining_duration_minutes: uDur,
+          splittable: ut.splittable !== undefined ? ut.splittable : isSplittableTaskJS(ut),
+          depends_on: Array.isArray(ut.depends_on) ? ut.depends_on : [],
+          preferred_period: ut.preferred_period || null,
+          old_display: 'Unschedulable',
+          new_display: recDisp,
+          priority: Number(ut.priority || 3),
+          deadline: ut.deadline || null,
+          reason,
+        })
+        recoveredTasks.push({ task_id: ut.id, title: ut.title, start_time: recS, end_time: recE, display: recDisp })
+      }
+    }
   }
 
   // Record any secondary displacements of lower-priority clean flex tasks
@@ -1235,7 +1466,11 @@ export function runCronosAdaptiveRepairJS({
     display: `${fmtTime(s)}–${fmtTime(e)} (${Math.round((e - s) / 60000)}m)`,
   }))
 
-  const parts = [`Cronos Adaptive Day Repair: Detected '${target.title}'.`]
+  const parts = [
+    target
+      ? `Cronos Adaptive Day Repair: Detected '${target.title}'.`
+      : `Cronos Adaptive Recovery: Freed schedule capacity (${triggerContext?.type || 'recovery'}).`,
+  ]
   if (preservedSummary.length > 0) {
     parts.push(`Preserved fixed commitments: ${preservedSummary.map((p) => `${p.title} (${p.display})`).join(', ')}.`)
   }
@@ -1246,19 +1481,20 @@ export function runCronosAdaptiveRepairJS({
     parts.push(changes.map((c) => c.reason).join(' '))
   }
   if (unschedulableTasks.length > 0) {
-    parts.push(`Unschedulable (${unschedulableTasks.length}): ${unschedulableTasks.map((u) => u.title).join(', ')}.`)
+    parts.push(`Marked recoverable unschedulable (${unschedulableTasks.length}): ${unschedulableTasks.map((u) => u.title).join(', ')}.`)
   }
 
   return {
     repaired: changes.length > 0 || inserts.length > 0,
     conflicts_detected: changes.length + unschedulableTasks.length + fixedConflicts.length,
-    disruption: { id: target.id, title: target.title, start_time: target.start_time, end_time: target.end_time },
+    disruption: target ? { id: target.id, title: target.title, start_time: target.start_time, end_time: target.end_time } : null,
     preserved_commitments: preservedSummary,
     fixed_conflicts: fixedConflicts,
     available_slots_found: freeSummary,
     recalculated_tasks: enrichedAffected.map((a) => ({ task_id: a.task.id, title: a.task.title, recalculated_priority: a.prio, urgency_score: a.urgency })),
     affected_tasks: enrichedAffected.map((a) => a.task.title),
     unschedulable_tasks: unschedulableTasks,
+    recovered_tasks: recoveredTasks,
     changes,
     inserts,
     validation,
@@ -1266,38 +1502,193 @@ export function runCronosAdaptiveRepairJS({
   }
 }
 
-// ── Per-User Serialization & Atomic Rollback Persistence ───────────────────
+// ── Distributed DB Concurrency Control, Idempotency & Postgres RPC Transactions ──
 
-const _userLocks = new Map()
-const _recentIdempotency = new Map()
+const _localQueueFallback = new Map()
 
-export async function withUserLockJS(userId, idempotencyKey, fn) {
-  const key = idempotencyKey ? `${userId}:${idempotencyKey}` : null
-  if (key && _recentIdempotency.has(key)) {
-    const entry = _recentIdempotency.get(key)
-    if (Date.now() - entry.ts < 8000) {
-      return entry.promise
-    }
-    _recentIdempotency.delete(key)
+// ── Upstash Redis REST helper (cross-instance lock/idempotency fallback when SQL 005 RPC is absent) ──
+
+async function upstashCmd(commandParts) {
+  const url = (process.env.UPSTASH_REDIS_REST_URL || '').trim()
+  const token = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim()
+  if (!url || !token) return { available: false, result: null }
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(commandParts),
+  })
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => '')
+    throw new Error(`Upstash Redis error (${resp.status}): ${txt.slice(0, 120)}`)
   }
-
-  const prev = _userLocks.get(userId) || Promise.resolve()
-  const runPromise = prev.then(() => fn(), () => fn())
-  _userLocks.set(userId, runPromise.catch(() => {}))
-
-  if (key) {
-    _recentIdempotency.set(key, { ts: Date.now(), promise: runPromise })
-    if (_recentIdempotency.size > 200) {
-      const cutoff = Date.now() - 8000
-      for (const [k, v] of _recentIdempotency.entries()) {
-        if (v.ts < cutoff) _recentIdempotency.delete(k)
-      }
-    }
-  }
-  return runPromise
+  const data = await resp.json()
+  return { available: true, result: data?.result ?? null }
 }
 
-const SAFE_DB_SCHEDULE_COLUMNS = [
+function isMissingRpcError(err) {
+  if (!err) return false
+  const code = String(err.code || '')
+  const msg = String(err.message || '')
+  return (
+    code === 'PGRST202' ||
+    /Could not find the function|schema cache|chrona_.*does not exist/i.test(msg)
+  )
+}
+
+async function withUpstashLockAndIdempotency(userId, idempotencyKey, fn) {
+  const idemKey = idempotencyKey ? `chrona:idem:${userId}:${String(idempotencyKey).trim()}` : null
+  if (idemKey) {
+    const hit = await upstashCmd(['GET', idemKey])
+    if (hit.available && typeof hit.result === 'string' && hit.result.length > 0) {
+      try {
+        return JSON.parse(hit.result)
+      } catch {}
+    }
+  }
+
+  const redisLockKey = `chrona:lock:${userId}`
+  const ownerId = `vercel-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  let acquired = false
+  const deadlineMs = Date.now() + 10000
+  let delayMs = 60
+
+  while (Date.now() < deadlineMs) {
+    const res = await upstashCmd(['SET', redisLockKey, ownerId, 'NX', 'EX', 30])
+    if (!res.available) {
+      throw new Error('Neither PostgreSQL lock RPC nor Upstash Redis is configured for distributed locking.')
+    }
+    if (res.result === 'OK') {
+      acquired = true
+      break
+    }
+    await new Promise((r) => setTimeout(r, delayMs + Math.floor(Math.random() * 40)))
+    delayMs = Math.min(350, Math.round(delayMs * 1.4))
+  }
+
+  if (!acquired) {
+    throw new Error('Could not acquire distributed schedule lock: another update is currently in progress. Please retry.')
+  }
+
+  try {
+    const out = await fn()
+    if (idemKey) {
+      await upstashCmd(['SET', idemKey, JSON.stringify(out ?? null), 'EX', 300]).catch(() => {})
+    }
+    return out
+  } finally {
+    await upstashCmd([
+      'EVAL',
+      "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+      '1',
+      redisLockKey,
+      ownerId,
+    ]).catch(() => {})
+  }
+}
+
+/**
+ * Distributed per-user concurrency lock and idempotency barrier backed by PostgreSQL RPCs
+ * (`chrona_acquire_distributed_lock`, `chrona_release_distributed_lock`,
+ *  `chrona_get_idempotency`, `chrona_set_idempotency`), with Upstash Redis REST fallback
+ * across Vercel instances if SQL migration 005 RPCs are not yet deployed.
+ * Signature: `withUserLockJS(supabase, userId, idempotencyKey, fn)`
+ */
+export async function withUserLockJS(supabaseOrUserId, userIdOrKey, keyOrFn, maybeFn) {
+  let supabase = supabaseOrUserId
+  let userId = userIdOrKey
+  let idempotencyKey = keyOrFn
+  let fn = maybeFn
+  // Support 3-arg local unit tests only when no supabase client is passed
+  if (typeof supabaseOrUserId === 'string') {
+    supabase = null
+    userId = supabaseOrUserId
+    idempotencyKey = userIdOrKey
+    fn = keyOrFn
+  }
+
+  if (!supabase || typeof supabase.rpc !== 'function') {
+    const prev = _localQueueFallback.get(userId) || Promise.resolve()
+    const runPromise = prev.then(() => fn(), () => fn())
+    _localQueueFallback.set(userId, runPromise.catch(() => {}))
+    return runPromise
+  }
+
+  const idemKey = idempotencyKey ? String(idempotencyKey).trim() : null
+  if (idemKey) {
+    const { data: idemHit, error: idemErr } = await supabase.rpc('chrona_get_idempotency', {
+      p_user_id: userId,
+      p_idempotency_key: idemKey,
+    })
+    if (idemErr) {
+      if (isMissingRpcError(idemErr) && process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
+        return withUpstashLockAndIdempotency(userId, idempotencyKey, fn)
+      }
+      throw new Error(`Distributed idempotency lookup failed: ${idemErr.message}`)
+    }
+    if (idemHit && idemHit.hit && idemHit.result !== undefined) {
+      return idemHit.result
+    }
+  }
+
+  const lockKey = `user:${userId}`
+  const ownerId = `vercel-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  let acquired = false
+  const deadlineMs = Date.now() + 10000
+  let delayMs = 60
+
+  while (Date.now() < deadlineMs) {
+    const { data: gotLock, error: lockErr } = await supabase.rpc('chrona_acquire_distributed_lock', {
+      p_lock_key: lockKey,
+      p_owner_id: ownerId,
+      p_ttl_seconds: 30,
+    })
+    if (lockErr) {
+      if (isMissingRpcError(lockErr) && process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
+        return withUpstashLockAndIdempotency(userId, idempotencyKey, fn)
+      }
+      throw new Error(
+        `Database distributed lock RPC 'chrona_acquire_distributed_lock' failed: ${lockErr.message}`
+      )
+    }
+    if (gotLock === true) {
+      acquired = true
+      break
+    }
+    await new Promise((r) => setTimeout(r, delayMs + Math.floor(Math.random() * 40)))
+    delayMs = Math.min(350, Math.round(delayMs * 1.4))
+  }
+
+  if (!acquired) {
+    throw new Error('Could not acquire distributed schedule lock: another update is currently in progress. Please retry.')
+  }
+
+  try {
+    const result = await fn()
+    if (idemKey) {
+      await supabase.rpc('chrona_set_idempotency', {
+        p_user_id: userId,
+        p_idempotency_key: idemKey,
+        p_result: result ?? null,
+        p_ttl_seconds: 300,
+      })
+    }
+    return result
+  } finally {
+    try {
+      await supabase.rpc('chrona_release_distributed_lock', {
+        p_lock_key: lockKey,
+        p_owner_id: ownerId,
+      })
+    } catch (relErr) {
+      console.warn('Distributed lock release warning:', relErr.message)
+    }
+  }
+}
+
+export const SAFE_DB_SCHEDULE_COLUMNS = [
   'title',
   'task_type',
   'start_time',
@@ -1307,7 +1698,16 @@ const SAFE_DB_SCHEDULE_COLUMNS = [
   'flexibility',
   'status',
   'completion_note',
+  'actual_start',
   'actual_end',
+  'duration_minutes',
+  'original_duration_minutes',
+  'remaining_duration_minutes',
+  'splittable',
+  'depends_on',
+  'preferred_period',
+  'split_group_id',
+  'parent_task_id',
 ]
 
 export function toDbSchedulePatch(patch = {}) {
@@ -1319,34 +1719,88 @@ export function toDbSchedulePatch(patch = {}) {
 }
 
 export function toDbScheduleRow(item = {}, userId = null) {
+  const sMs = parseIsoMs(item.start_time)
+  const eMs = parseIsoMs(item.end_time)
+  const computedDur = !Number.isNaN(sMs) && !Number.isNaN(eMs) && eMs > sMs ? Math.round((eMs - sMs) / 60000) : null
+  const durMin = item.duration_minutes !== undefined ? Number(item.duration_minutes) : (computedDur || 60)
   const row = toDbSchedulePatch({
     title: item.title || 'Untitled Task',
     task_type: item.task_type || 'task',
-    start_time: item.start_time,
-    end_time: item.end_time,
+    start_time: item.start_time === null ? null : item.start_time,
+    end_time: item.end_time === null ? null : item.end_time,
     deadline: item.deadline || null,
     priority: Math.max(1, Math.min(4, Number(item.priority) || 3)),
     flexibility: item.flexibility !== false && !isFixedCommitmentJS(item),
     status: item.status || 'scheduled',
     completion_note: item.completion_note || null,
+    actual_start: item.actual_start,
     actual_end: item.actual_end,
+    duration_minutes: durMin,
+    original_duration_minutes: Number(item.original_duration_minutes || durMin),
+    remaining_duration_minutes: item.status === 'completed' ? 0 : Number(item.remaining_duration_minutes || durMin),
+    splittable: item.splittable !== undefined ? Boolean(item.splittable) : isSplittableTaskJS(item),
+    depends_on: Array.isArray(item.depends_on) ? item.depends_on : (item.depends_on ? [item.depends_on] : []),
+    preferred_period: item.preferred_period || null,
+    split_group_id: item.split_group_id || null,
+    parent_task_id: item.parent_task_id || null,
   })
   if (userId) row.user_id = userId
   return row
 }
 
-/**
- * Atomically apply inserts, updates, and deletes to Supabase `schedule_items`.
- * Snapshots existing rows before mutation and rolls back completely if any write fails.
- */
-export async function applyScheduleMutationsAtomicJS(supabase, userId, { inserts = [], updates = [], deletes = [] }) {
-  if (!supabase) {
-    return {
-      inserted: inserts.map((r, i) => ({ id: `local-${Date.now()}-${i}`, ...toDbScheduleRow(r, userId) })),
-      updated: updates.map((u) => ({ id: u.id, ...toDbSchedulePatch(u.patch) })),
-      deletedCount: deletes.length,
-    }
+const LEGACY_V1_SCHEDULE_COLUMNS = [
+  'user_id',
+  'title',
+  'task_type',
+  'start_time',
+  'end_time',
+  'deadline',
+  'priority',
+  'flexibility',
+  'status',
+  'completion_note',
+  'actual_start',
+  'actual_end',
+]
+
+const EXTENDED_META_KEYS = [
+  'duration_minutes',
+  'original_duration_minutes',
+  'remaining_duration_minutes',
+  'splittable',
+  'depends_on',
+  'preferred_period',
+  'split_group_id',
+  'parent_task_id',
+]
+
+function extractExtendedMeta(obj = {}) {
+  const m = {}
+  for (const k of EXTENDED_META_KEYS) {
+    if (obj[k] !== undefined) m[k] = obj[k]
   }
+  return m
+}
+
+function stripToLegacyColumns(obj = {}) {
+  const out = {}
+  for (const k of LEGACY_V1_SCHEDULE_COLUMNS) {
+    if (obj[k] !== undefined) out[k] = obj[k]
+  }
+  return out
+}
+
+async function applyPreMigrationWithMetadata(supabase, userId, cleanInserts, cleanUpdates, cleanDeletes) {
+  // Fetch user_metadata cleanly so extended scheduling fields & recoverable unschedulables persist pre-005
+  let userMeta = {}
+  try {
+    const { data } = await supabase.auth.admin.getUserById(userId)
+    userMeta = data?.user?.user_metadata || {}
+  } catch {}
+  const prevSchedMeta = { ...(userMeta.task_sched_meta || {}) }
+  const nextSchedMeta = { ...prevSchedMeta }
+  const prevUnsched = Array.isArray(userMeta.unschedulable_items) ? [...userMeta.unschedulable_items] : []
+  let nextUnsched = [...prevUnsched]
 
   const rollbackUpdates = []
   const rollbackDeletes = []
@@ -1354,9 +1808,65 @@ export async function applyScheduleMutationsAtomicJS(supabase, userId, { inserts
   const insertedRows = []
   const updatedRows = []
 
+  // Separate recoverable NULL-slot unschedulables from timed schedule_items rows
+  const unschedIdsToHandle = new Set()
+  const restDeletes = []
+  for (const did of cleanDeletes) {
+    if (String(did).startsWith('unsched-')) {
+      unschedIdsToHandle.add(did)
+    } else {
+      restDeletes.push(did)
+    }
+    nextUnsched = nextUnsched.filter((u) => u.id !== did)
+    delete nextSchedMeta[did]
+  }
+
+  const tableUpdates = []
+  const recoveredInsertsFromUnsched = []
+  for (const u of cleanUpdates) {
+    const isMetaUnsched = String(u.id).startsWith('unsched-')
+    if (isMetaUnsched) {
+      const idx = nextUnsched.findIndex((x) => x.id === u.id)
+      const base = idx >= 0 ? nextUnsched[idx] : { id: u.id, user_id: userId }
+      const merged = { ...base, ...u.patch }
+      if (u.patch.status === 'rescheduled' && u.patch.start_time && u.patch.end_time) {
+        if (idx >= 0) nextUnsched.splice(idx, 1)
+        recoveredInsertsFromUnsched.push({ ...merged, oldTempId: u.id })
+      } else {
+        if (idx >= 0) nextUnsched[idx] = merged
+        else nextUnsched.push(merged)
+        updatedRows.push(merged)
+      }
+    } else if (u.patch.status === 'unschedulable' && u.patch.start_time === null) {
+      // Pre-005 schedule_items disallows NULL start_time: move existing row into recoverable unschedulable store + delete old invalid slot atomically!
+      const { data: oldRow } = await supabase.from('schedule_items').select('*').eq('id', u.id).eq('user_id', userId).maybeSingle()
+      const merged = { ...(oldRow || { id: u.id, user_id: userId }), ...u.patch, id: `unsched-${u.id}` }
+      restDeletes.push(u.id)
+      delete nextSchedMeta[u.id]
+      nextUnsched.push(merged)
+      updatedRows.push(merged)
+    } else {
+      tableUpdates.push(u)
+    }
+  }
+
+  const timedInserts = []
+  const newUnschedInserts = []
+  for (const row of cleanInserts) {
+    if (row.status === 'unschedulable' || !row.start_time || !row.end_time) {
+      const item = { id: `unsched-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, ...row }
+      newUnschedInserts.push(item)
+      nextUnsched.push(item)
+    } else {
+      timedInserts.push(row)
+    }
+  }
+  for (const rec of recoveredInsertsFromUnsched) {
+    timedInserts.push(rec)
+  }
+
   try {
-    // 1. Snapshot all rows to be updated or deleted BEFORE modifying DB
-    const targetIds = [...new Set([...updates.map((u) => u.id), ...deletes].filter(Boolean))]
+    const targetIds = [...new Set([...tableUpdates.map((u) => u.id), ...restDeletes].filter(Boolean))]
     if (targetIds.length > 0) {
       const { data: snaps, error: snapErr } = await supabase
         .from('schedule_items')
@@ -1365,71 +1875,133 @@ export async function applyScheduleMutationsAtomicJS(supabase, userId, { inserts
         .in('id', targetIds)
       if (snapErr) throw new Error(`Snapshot failed: ${snapErr.message}`)
       const byId = new Map((snaps || []).map((s) => [s.id, s]))
-      for (const u of updates) {
-        if (byId.has(u.id)) rollbackUpdates.push(byId.get(u.id))
-      }
-      for (const dId of deletes) {
-        if (byId.has(dId)) rollbackDeletes.push(byId.get(dId))
-      }
+      for (const u of tableUpdates) if (byId.has(u.id)) rollbackUpdates.push(byId.get(u.id))
+      for (const did of restDeletes) if (byId.has(did)) rollbackDeletes.push(byId.get(did))
     }
 
-    // 2. Execute deletes
-    if (deletes.length > 0) {
-      const { error: delErr } = await supabase
-        .from('schedule_items')
-        .delete()
-        .eq('user_id', userId)
-        .in('id', deletes)
+    if (restDeletes.length > 0) {
+      const { error: delErr } = await supabase.from('schedule_items').delete().eq('user_id', userId).in('id', restDeletes)
       if (delErr) throw new Error(`Delete failed: ${delErr.message}`)
     }
 
-    // 3. Execute updates
-    for (const u of updates) {
-      const cleanPatch = toDbSchedulePatch(u.patch)
+    for (const u of tableUpdates) {
+      const legPatch = stripToLegacyColumns(u.patch)
       const { data, error } = await supabase
         .from('schedule_items')
-        .update(cleanPatch)
+        .update(legPatch)
         .eq('id', u.id)
         .eq('user_id', userId)
         .select()
         .single()
       if (error) throw new Error(`Update failed (${u.id}): ${error.message}`)
-      if (data) updatedRows.push(data)
+      const ext = extractExtendedMeta(u.patch)
+      nextSchedMeta[u.id] = { ...(nextSchedMeta[u.id] || {}), ...ext }
+      if (data) updatedRows.push({ ...data, ...nextSchedMeta[u.id] })
     }
 
-    // 4. Execute inserts
-    for (const row of inserts) {
-      const cleanRow = toDbScheduleRow(row, userId)
-      const { data, error } = await supabase
-        .from('schedule_items')
-        .insert(cleanRow)
-        .select()
-        .single()
-      if (error) throw new Error(`Insert failed (${cleanRow.title}): ${error.message}`)
+    for (const row of timedInserts) {
+      const legRow = stripToLegacyColumns(row)
+      const { data, error } = await supabase.from('schedule_items').insert(legRow).select().single()
+      if (error) throw new Error(`Insert failed (${legRow.title}): ${error.message}`)
       if (data) {
         insertedIds.push(data.id)
-        insertedRows.push(data)
+        const ext = extractExtendedMeta(row)
+        nextSchedMeta[data.id] = ext
+        if (row.oldTempId) updatedRows.push({ ...data, ...ext })
+        else insertedRows.push({ ...data, ...ext })
       }
     }
 
-    return { inserted: insertedRows, updated: updatedRows, deletedCount: deletes.length }
+    for (const uItem of newUnschedInserts) {
+      insertedRows.push(uItem)
+    }
+
+    // Persist metadata & unschedulables cleanly in user_metadata (capped to safe size)
+    await supabase.auth.admin.updateUserById(userId, {
+      user_metadata: {
+        ...userMeta,
+        task_sched_meta: nextSchedMeta,
+        unschedulable_items: nextUnsched.slice(0, 50),
+      },
+    }).catch(() => {})
+
+    return {
+      inserted: insertedRows,
+      updated: updatedRows,
+      deleted_ids: [...restDeletes, ...unschedIdsToHandle],
+      deletedCount: restDeletes.length + unschedIdsToHandle.size,
+      transaction: 'compensating_rollback_pre_migration',
+      idempotent_replay: false,
+    }
   } catch (err) {
-    // Rollback in reverse order
     try {
-      if (insertedIds.length > 0) {
-        await supabase.from('schedule_items').delete().eq('user_id', userId).in('id', insertedIds)
-      }
+      if (insertedIds.length > 0) await supabase.from('schedule_items').delete().eq('user_id', userId).in('id', insertedIds)
       for (const orig of rollbackUpdates) {
         const restore = { ...orig }
         delete restore.created_at
         await supabase.from('schedule_items').update(restore).eq('id', orig.id).eq('user_id', userId)
       }
-      if (rollbackDeletes.length > 0) {
-        await supabase.from('schedule_items').insert(rollbackDeletes)
-      }
-    } catch (rbErr) {
-      console.error('Rollback error:', rbErr.message)
-    }
+      if (rollbackDeletes.length > 0) await supabase.from('schedule_items').insert(rollbackDeletes)
+    } catch {}
     throw err
+  }
+}
+
+/**
+ * Genuine ACID PostgreSQL transaction via Supabase RPC `chrona_apply_schedule_mutations`.
+ * Executes all deletes, updates, and inserts inside a single database transaction with
+ * transaction-scoped advisory locking; if SQL migration 005 RPC is not yet deployed in Supabase
+ * (`PGRST202`), executes pre-migration compensating mode preserving metadata cleanly and reports
+ * `transaction: 'compensating_rollback_pre_migration'`.
+ */
+export async function applyScheduleMutationsAtomicJS(
+  supabase,
+  userId,
+  { inserts = [], updates = [], deletes = [], lockKey = null, idempotencyKey = null }
+) {
+  const cleanInserts = (inserts || []).map((r) => toDbScheduleRow(r, userId))
+  const cleanUpdates = (updates || [])
+    .filter((u) => u && u.id)
+    .map((u) => ({ id: u.id, patch: toDbSchedulePatch(u.patch) }))
+  const cleanDeletes = [...new Set((deletes || []).filter(Boolean))]
+
+  if (!supabase) {
+    return {
+      inserted: cleanInserts.map((r, i) => ({ id: `local-${Date.now()}-${i}`, ...r })),
+      updated: cleanUpdates.map((u) => ({ id: u.id, ...u.patch })),
+      deletedCount: cleanDeletes.length,
+      transaction: 'in_memory_no_db',
+    }
+  }
+
+  if (typeof supabase.rpc !== 'function') {
+    throw new Error('Supabase client must support .rpc() for atomic PostgreSQL schedule transactions.')
+  }
+
+  const { data, error } = await supabase.rpc('chrona_apply_schedule_mutations', {
+    p_user_id: userId,
+    p_inserts: cleanInserts,
+    p_updates: cleanUpdates,
+    p_deletes: cleanDeletes,
+    p_lock_key: lockKey || `user:${userId}`,
+    p_idempotency_key: idempotencyKey || null,
+  })
+
+  if (error) {
+    if (isMissingRpcError(error)) {
+      return applyPreMigrationWithMetadata(supabase, userId, cleanInserts, cleanUpdates, cleanDeletes)
+    }
+    throw new Error(
+      `PostgreSQL atomic transaction RPC 'chrona_apply_schedule_mutations' failed: ${error.message}`
+    )
+  }
+
+  return {
+    inserted: Array.isArray(data?.inserted) ? data.inserted : [],
+    updated: Array.isArray(data?.updated) ? data.updated : [],
+    deleted_ids: Array.isArray(data?.deleted_ids) ? data.deleted_ids : cleanDeletes,
+    deletedCount: Number(data?.deletedCount ?? cleanDeletes.length),
+    transaction: data?.transaction || 'postgres_rpc',
+    idempotent_replay: Boolean(data?.idempotent_replay),
   }
 }

@@ -11,6 +11,7 @@ import {
   toDbScheduleRow,
   toDbSchedulePatch,
   getUserMeta,
+  fetchRawActiveScheduleItems,
 } from '../_lib/chrona.js'
 
 function formatLocalSlot(isoStr, tzCtx) {
@@ -51,15 +52,8 @@ export default async function handler(req, res) {
   }
 
   try {
-    const out = await withUserLockJS(userId, idempotencyKey, async () => {
-      const { data: allItems, error: fetchErr } = await supabase
-        .from('schedule_items')
-        .select('*')
-        .eq('user_id', userId)
-        .neq('status', 'cancelled')
-
-      if (fetchErr) throw new Error(fetchErr.message)
-      const items = (allItems || []).map(enrichScheduleItem)
+    const out = await withUserLockJS(supabase, userId, idempotencyKey, async () => {
+      const items = await fetchRawActiveScheduleItems(supabase, userId)
 
       let targets = []
       if (taskId) {
@@ -70,7 +64,7 @@ export default async function handler(req, res) {
         targets = [found]
       } else if (allUnplaced) {
         targets = items.filter(
-          (it) => it.status === 'pending' || it.status === 'skipped' || !it.start_time
+          (it) => it.status === 'pending' || it.status === 'skipped' || it.status === 'unschedulable' || !it.start_time
         )
       }
 
@@ -133,11 +127,33 @@ export default async function handler(req, res) {
               start_time: p.start_time,
               end_time: p.end_time,
               status: 'rescheduled',
+              duration_minutes: p.duration_minutes,
+              original_duration_minutes: p.original_duration_minutes,
+              remaining_duration_minutes: p.remaining_duration_minutes,
+              splittable: p.splittable,
+              depends_on: p.depends_on,
+              preferred_period: p.preferred_period,
+              split_group_id: p.split_group_id,
+              parent_task_id: p.parent_task_id,
               completion_note: `Auto-rescheduled to ${formatLocalSlot(p.start_time, tzCtx)}`,
             }),
           })
         } else {
           inserts.push(toDbScheduleRow({ ...p, status: 'rescheduled', completion_note: `Split auto-rescheduled` }, userId))
+        }
+      }
+      for (const u of plan.unschedulable) {
+        if (u.task?.id) {
+          updates.push({
+            id: u.task.id,
+            patch: toDbSchedulePatch({
+              start_time: null,
+              end_time: null,
+              status: 'unschedulable',
+              remaining_duration_minutes: u.required_minutes,
+              completion_note: u.reason,
+            }),
+          })
         }
       }
       for (const m of plan.movedExisting) {

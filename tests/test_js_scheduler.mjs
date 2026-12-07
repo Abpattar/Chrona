@@ -15,6 +15,7 @@ import {
   saveExtractedTasks,
   runCronosRepairJS,
   processScheduleChatTurnJS,
+  fetchRawActiveScheduleItems,
   getTimezoneContext,
 } from '../api/_lib/chrona.js'
 import chatHandler from '../api/chat.js'
@@ -47,7 +48,73 @@ function makeDayTz(dayStr, hhmm = '05:30') {
 async function withMockSupabaseHttpServer(initialRows, fn) {
   const rows = initialRows.map((r, i) => ({ id: r.id || `http-${i + 1}`, ...r }))
   const meta = { wake_time: '06:00', sleep_time: '23:00', unavailable_windows: [], rescheduled_task_ids: [], repair_logs: [] }
+  const locks = new Map()
+  const idempotency = new Map()
   let seq = 200
+
+  function execRpc(rpcName, params = {}) {
+    if (rpcName === 'chrona_acquire_distributed_lock') {
+      const k = params.p_lock_key
+      const cur = locks.get(k)
+      if (cur && cur.expiresAt > Date.now() && cur.owner !== params.p_owner_id) return { status: 200, body: false }
+      locks.set(k, { owner: params.p_owner_id, expiresAt: Date.now() + (params.p_ttl_seconds || 30) * 1000 })
+      return { status: 200, body: true }
+    }
+    if (rpcName === 'chrona_release_distributed_lock') {
+      const k = params.p_lock_key
+      if (locks.get(k)?.owner === params.p_owner_id) locks.delete(k)
+      return { status: 200, body: true }
+    }
+    if (rpcName === 'chrona_get_idempotency') {
+      const hit = idempotency.get(`${params.p_user_id}:${params.p_idempotency_key}`)
+      return { status: 200, body: hit && hit.expiresAt > Date.now() ? { hit: true, result: hit.result } : { hit: false } }
+    }
+    if (rpcName === 'chrona_set_idempotency') {
+      idempotency.set(`${params.p_user_id}:${params.p_idempotency_key}`, {
+        result: params.p_result,
+        expiresAt: Date.now() + (params.p_ttl_seconds || 300) * 1000,
+      })
+      return { status: 200, body: true }
+    }
+    if (rpcName === 'chrona_apply_schedule_mutations') {
+      const uid = params.p_user_id
+      const snapshot = rows.map((r) => ({ ...r }))
+      try {
+        const delIds = new Set(params.p_deletes || [])
+        const deleted_ids = []
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if (rows[i].user_id === uid && delIds.has(rows[i].id)) {
+            deleted_ids.push(rows[i].id)
+            rows.splice(i, 1)
+          }
+        }
+        const updated = []
+        for (const u of params.p_updates || []) {
+          const idx = rows.findIndex((r) => r.id === u.id && r.user_id === uid)
+          if (idx < 0) throw new Error(`Row ${u.id} not found`)
+          const next = { ...rows[idx], ...(u.patch || {}) }
+          if ((next.start_time === null) !== (next.end_time === null)) throw new Error('Constraint no_zero_duration violation')
+          if (next.start_time && next.end_time && new Date(next.end_time) <= new Date(next.start_time)) throw new Error('Constraint no_zero_duration violation')
+          rows[idx] = next
+          updated.push({ ...next })
+        }
+        const inserted = []
+        for (const ins of params.p_inserts || []) {
+          const row = { id: ins.id || `http-row-${++seq}`, user_id: uid, ...ins }
+          if ((row.start_time === null) !== (row.end_time === null)) throw new Error('Constraint no_zero_duration violation')
+          if (row.start_time && row.end_time && new Date(row.end_time) <= new Date(row.start_time)) throw new Error('Constraint no_zero_duration violation')
+          rows.push(row)
+          inserted.push({ ...row })
+        }
+        return { status: 200, body: { inserted, updated, deleted_ids, deletedCount: deleted_ids.length, transaction: 'postgres_rpc' } }
+      } catch (e) {
+        rows.length = 0
+        rows.push(...snapshot)
+        return { status: 400, body: { message: e.message } }
+      }
+    }
+    return { status: 404, body: { message: `Unknown RPC ${rpcName}` } }
+  }
 
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1')
@@ -57,6 +124,14 @@ async function withMockSupabaseHttpServer(initialRows, fn) {
     const body = raw ? JSON.parse(raw) : null
     const accept = String(req.headers.accept || '')
     const wantSingle = accept.includes('application/vnd.pgrst.object+json')
+
+    if (u.pathname.startsWith('/rest/v1/rpc/')) {
+      const rpcName = u.pathname.slice('/rest/v1/rpc/'.length)
+      const out = execRpc(rpcName, body || {})
+      res.writeHead(out.status, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(out.body))
+      return
+    }
 
     if (u.pathname.startsWith('/auth/v1/admin/users/')) {
       if (req.method === 'PUT') Object.assign(meta, body?.user_metadata || {})
@@ -136,11 +211,14 @@ async function withMockSupabaseHttpServer(initialRows, fn) {
   }
 }
 
-function createMockSupabase({ initialRows = [], failOnOp = null } = {}) {
+function createMockSupabase({ initialRows = [], failOnOp = null, failOnRpc = null } = {}) {
   const state = {
     rows: initialRows.map((r, idx) => ({ id: r.id || `row-${idx + 1}`, ...r })),
     repairs: [],
     notifications: [],
+    locks: new Map(),
+    idempotency: new Map(),
+    rpcCalls: [],
     meta: {
       wake_time: '06:00',
       sleep_time: '23:00',
@@ -261,6 +339,85 @@ function createMockSupabase({ initialRows = [], failOnOp = null } = {}) {
           return { data: { user: { user_metadata: state.meta } }, error: null }
         },
       },
+    },
+    async rpc(rpcName, params = {}) {
+      state.rpcCalls.push({ rpcName, params })
+      if (failOnRpc && failOnRpc(rpcName, params)) {
+        return { data: null, error: { message: `Injected RPC failure on ${rpcName}` } }
+      }
+      if (rpcName === 'chrona_acquire_distributed_lock') {
+        const k = params.p_lock_key
+        const cur = state.locks.get(k)
+        if (cur && cur.expiresAt > Date.now() && cur.owner !== params.p_owner_id) {
+          return { data: false, error: null }
+        }
+        state.locks.set(k, { owner: params.p_owner_id, expiresAt: Date.now() + (params.p_ttl_seconds || 30) * 1000 })
+        return { data: true, error: null }
+      }
+      if (rpcName === 'chrona_release_distributed_lock') {
+        const k = params.p_lock_key
+        if (state.locks.get(k)?.owner === params.p_owner_id) state.locks.delete(k)
+        return { data: true, error: null }
+      }
+      if (rpcName === 'chrona_get_idempotency') {
+        const hit = state.idempotency.get(`${params.p_user_id}:${params.p_idempotency_key}`)
+        return { data: hit && hit.expiresAt > Date.now() ? { hit: true, result: hit.result } : { hit: false }, error: null }
+      }
+      if (rpcName === 'chrona_set_idempotency') {
+        state.idempotency.set(`${params.p_user_id}:${params.p_idempotency_key}`, {
+          result: params.p_result,
+          expiresAt: Date.now() + (params.p_ttl_seconds || 300) * 1000,
+        })
+        return { data: true, error: null }
+      }
+      if (rpcName === 'chrona_apply_schedule_mutations') {
+        const uid = params.p_user_id
+        if (params.p_idempotency_key) {
+          const hit = state.idempotency.get(`${uid}:${params.p_idempotency_key}`)
+          if (hit && hit.expiresAt > Date.now()) {
+            return { data: { ...hit.result, idempotent_replay: true }, error: null }
+          }
+        }
+        // Snapshot for genuine atomic transaction semantics
+        const snapshot = state.rows.map((r) => ({ ...r }))
+        try {
+          const delSet = new Set(params.p_deletes || [])
+          const deleted_ids = []
+          for (let i = state.rows.length - 1; i >= 0; i--) {
+            if (state.rows[i].user_id === uid && delSet.has(state.rows[i].id)) {
+              deleted_ids.push(state.rows[i].id)
+              state.rows.splice(i, 1)
+            }
+          }
+          const updated = []
+          for (const u of params.p_updates || []) {
+            const idx = state.rows.findIndex((r) => r.id === u.id && r.user_id === uid)
+            if (idx < 0) throw new Error(`Schedule item ${u.id} not found`)
+            const next = { ...state.rows[idx], ...(u.patch || {}) }
+            if ((next.start_time === null) !== (next.end_time === null)) throw new Error('Constraint no_zero_duration')
+            if (next.start_time && next.end_time && new Date(next.end_time) <= new Date(next.start_time)) throw new Error('Constraint no_zero_duration')
+            state.rows[idx] = next
+            updated.push({ ...next })
+          }
+          const inserted = []
+          for (const ins of params.p_inserts || []) {
+            const row = { id: ins.id || `gen-${++state.nextId}`, user_id: uid, ...ins }
+            if ((row.start_time === null) !== (row.end_time === null)) throw new Error('Constraint no_zero_duration')
+            if (row.start_time && row.end_time && new Date(row.end_time) <= new Date(row.start_time)) throw new Error('Constraint no_zero_duration')
+            state.rows.push(row)
+            inserted.push({ ...row })
+          }
+          const out = { inserted, updated, deleted_ids, deletedCount: deleted_ids.length, transaction: 'postgres_rpc' }
+          if (params.p_idempotency_key) {
+            state.idempotency.set(`${uid}:${params.p_idempotency_key}`, { result: out, expiresAt: Date.now() + 300000 })
+          }
+          return { data: out, error: null }
+        } catch (err) {
+          state.rows = snapshot
+          return { data: null, error: { message: err.message } }
+        }
+      }
+      return { data: null, error: { message: `Unknown RPC ${rpcName}` } }
     },
     from(table) {
       return new QueryBuilder(table)
@@ -497,7 +654,14 @@ test('Scenario 4: Insufficient available time honestly reports unschedulable ins
   assert.equal(res.saved.length, 0)
   assert.equal(res.unschedulable.length, 1)
   assert.match(res.unschedulable[0].reason, /Insufficient/i)
-  assert.equal(sb.state.rows.length, 1)
+  // Saved recoverably with status='unschedulable', NULL slots, and full duration metadata (no invalid/sleep slot!)
+  const unschedRow = sb.state.rows.find((r) => r.title === 'Write 3h Paper')
+  assert.ok(unschedRow)
+  assert.equal(unschedRow.status, 'unschedulable')
+  assert.equal(unschedRow.start_time, null)
+  assert.equal(unschedRow.end_time, null)
+  assert.equal(unschedRow.original_duration_minutes, 180)
+  assert.equal(unschedRow.remaining_duration_minutes, 180)
 })
 
 test('Scenario 5: Splittable vs Non-Splittable tasks across fragmented pockets', () => {
@@ -608,7 +772,7 @@ test('Scenario 8: Real Validator rejections, Atomic DB Rollback, Per-User Lockin
   }
   const sbFail = createMockSupabase({
     initialRows: [origRow],
-    failOnOp: (table, mode) => table === 'schedule_items' && mode === 'insert',
+    failOnRpc: (rpcName) => rpcName === 'chrona_apply_schedule_mutations',
   })
   await assert.rejects(() =>
     applyScheduleMutationsAtomicJS(sbFail, 'u-1', {
@@ -618,6 +782,19 @@ test('Scenario 8: Real Validator rejections, Atomic DB Rollback, Per-User Lockin
     })
   )
   assert.equal(sbFail.state.rows[0].start_time, isoAt(day, '10:00'))
+  assert.equal(sbFail.state.rpcCalls[0].rpcName, 'chrona_apply_schedule_mutations')
+
+  // Constraint error inside Postgres RPC (end <= start) rolls back BOTH updates and deletes atomically!
+  const sbConstraintFail = createMockSupabase({ initialRows: [origRow] })
+  await assert.rejects(() =>
+    applyScheduleMutationsAtomicJS(sbConstraintFail, 'u-1', {
+      updates: [{ id: 'orig-1', patch: { start_time: isoAt(day, '14:00'), end_time: isoAt(day, '15:00') } }],
+      inserts: [{ title: 'Bad End', start_time: isoAt(day, '18:00'), end_time: isoAt(day, '17:00') }],
+      deletes: [],
+    })
+  )
+  assert.equal(sbConstraintFail.state.rows.length, 1)
+  assert.equal(sbConstraintFail.state.rows[0].start_time, isoAt(day, '10:00'))
 
   const trace = []
   await Promise.all([
@@ -666,4 +843,312 @@ test('Scenario 8: Real Validator rejections, Atomic DB Rollback, Per-User Lockin
 
   assert.equal(typeof chatHandler, 'function')
   assert.equal(typeof autoReschedHandler, 'function')
+})
+
+test('Regression R2: Metadata (depends_on, splittable, preferred_period, original/remaining durations, split_group_id) survives Cronos recovery', async () => {
+  const day = futureDayStr(2)
+  const tz = makeDayTz(day, '05:30')
+  const sb = createMockSupabase({
+    initialRows: [
+      { id: 'dep-0', user_id: 'u-1', title: 'Outline', task_type: 'study', start_time: isoAt(day, '09:00'), end_time: isoAt(day, '10:00'), priority: 2, flexibility: true, status: 'scheduled' },
+      {
+        id: 't-meta',
+        user_id: 'u-1',
+        title: 'Write Thesis',
+        task_type: 'assignment',
+        start_time: isoAt(day, '14:00'),
+        end_time: isoAt(day, '15:30'),
+        duration_minutes: 90,
+        original_duration_minutes: 90,
+        remaining_duration_minutes: 90,
+        splittable: true,
+        depends_on: ['Outline'],
+        preferred_period: 'afternoon',
+        split_group_id: 'grp-thesis',
+        priority: 2,
+        flexibility: true,
+        status: 'scheduled',
+      },
+    ],
+  })
+
+  const rep = await runCronosRepairJS(
+    sb,
+    'u-1',
+    sb.state.rows,
+    { id: 'fix-m', title: 'Dept Seminar', task_type: 'meeting', start_time: isoAt(day, '14:00'), end_time: isoAt(day, '15:30'), flexibility: false },
+    tz,
+    { autoApply: true, notify: false }
+  )
+  assert.equal(rep.repaired, true)
+  const updated = sb.state.rows.find((r) => r.id === 't-meta')
+  assert.deepEqual(updated.depends_on, ['Outline'])
+  assert.equal(updated.splittable, true)
+  assert.equal(updated.preferred_period, 'afternoon')
+  assert.equal(updated.original_duration_minutes, 90)
+  assert.equal(updated.remaining_duration_minutes, 90)
+  assert.equal(updated.split_group_id, 'grp-thesis')
+  assert.ok(new Date(updated.start_time).getTime() >= new Date(isoAt(day, '10:00')).getTime())
+})
+
+test('Regression R3: Distributed DB Lock serialization & DB-backed Idempotency replay', async () => {
+  const sb = createMockSupabase()
+  let executions = 0
+  const r1 = await withUserLockJS(sb, 'u-dist', 'key-abc', async () => {
+    executions++
+    return { ok: true, count: executions }
+  })
+  const r2 = await withUserLockJS(sb, 'u-dist', 'key-abc', async () => {
+    executions++
+    return { ok: true, count: executions }
+  })
+  assert.equal(executions, 1)
+  assert.deepEqual(r1, r2)
+  assert.ok(sb.state.rpcCalls.some((c) => c.rpcName === 'chrona_acquire_distributed_lock'))
+  assert.ok(sb.state.rpcCalls.some((c) => c.rpcName === 'chrona_release_distributed_lock'))
+  assert.ok(sb.state.rpcCalls.some((c) => c.rpcName === 'chrona_set_idempotency'))
+})
+
+test('Regression R4: Stage-then-Validate-then-Commit aborts invalid chat operations without partial DB writes', async () => {
+  const day = futureDayStr(2)
+  const tz = makeDayTz(day, '05:30')
+  const originalFetch = globalThis.fetch
+  const oldGroq = process.env.GROQ_API_KEY
+  const oldGem = process.env.GEMINI_API_KEY
+  process.env.GROQ_API_KEY = 'mock-groq-key'
+  process.env.GEMINI_API_KEY = ''
+
+  // LLM emits BOTH a cancel operation AND an explicit update placing a flexible task inside sleeping hours (01:00 AM)
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('groq.com')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    message: 'Updated.',
+                    operations: [
+                      { op: 'cancel', target_id: 'keep-1' },
+                      {
+                        op: 'reschedule',
+                        target_id: 'flex-1',
+                        updates: { start_time: isoAt(day, '01:00'), end_time: isoAt(day, '02:00') },
+                      },
+                    ],
+                    tasks: [],
+                  }),
+                },
+              },
+            ],
+          }
+        },
+      }
+    }
+    return originalFetch(url, opts)
+  }
+
+  try {
+    const sb = createMockSupabase({
+      initialRows: [
+        { id: 'keep-1', user_id: 'u-1', title: 'Keep Task', task_type: 'task', start_time: isoAt(day, '09:00'), end_time: isoAt(day, '10:00'), flexibility: true, status: 'scheduled' },
+        { id: 'flex-1', user_id: 'u-1', title: 'Flex Task', task_type: 'study', start_time: isoAt(day, '11:00'), end_time: isoAt(day, '12:00'), flexibility: true, status: 'scheduled' },
+      ],
+    })
+    await assert.rejects(
+      () => processScheduleChatTurnJS(sb, 'u-1', { message: 'Cancel Keep Task and move Flex Task to 1 AM', tzCtx: tz }),
+      /validation|outside|Refused/i
+    )
+    // Stage-then-commit guarantee: Keep Task was NOT deleted because overall turn failed validation!
+    assert.equal(sb.state.rows.length, 2)
+    assert.ok(sb.state.rows.find((r) => r.id === 'keep-1'))
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env.GROQ_API_KEY = oldGroq
+    process.env.GEMINI_API_KEY = oldGem
+  }
+})
+
+test('Regression R5 & R6: All 5 Recovery Triggers (Delay, Cancellation, Early Completion, Deadline Change, New Commitment) + Recoverable Unschedulable', async () => {
+  const day = futureDayStr(2)
+  const dayNext = futureDayStr(3)
+
+  // 1) Cancellation & Early Completion recover an unschedulable task via real HTTP PostgREST/RPC server!
+  await withMockSupabaseHttpServer(
+    [
+      { id: 'blk-1', user_id: 'u-1', title: 'Workshop', task_type: 'class', start_time: isoAt(day, '06:00'), end_time: isoAt(day, '16:00'), priority: 1, flexibility: false, status: 'scheduled' },
+      { id: 'blk-2', user_id: 'u-1', title: 'Evening Shift', task_type: 'class', start_time: isoAt(day, '16:00'), end_time: isoAt(day, '23:00'), priority: 1, flexibility: false, status: 'scheduled' },
+      {
+        id: 'uns-1',
+        user_id: 'u-1',
+        title: 'Tax Filing',
+        task_type: 'assignment',
+        start_time: null,
+        end_time: null,
+        deadline: isoAt(day, '22:00'),
+        duration_minutes: 60,
+        original_duration_minutes: 60,
+        remaining_duration_minutes: 60,
+        priority: 1,
+        flexibility: true,
+        status: 'unschedulable',
+      },
+    ],
+    async (rows) => {
+      // Trigger: Early completion on blk-1 at 12:00 PM frees 12:00-16:00 -> recovers Tax Filing automatically!
+      const req = {
+        method: 'POST',
+        url: '/api/v4?route=tasks/complete',
+        headers: { 'x-user-id': 'u-1', 'x-timezone': 'Asia/Kolkata', 'x-timezone-offset': '330' },
+        body: { task_id: 'blk-1', actual_end: isoAt(day, '12:00') },
+      }
+      const { res, out } = makeRes()
+      await v4Handler(req, res)
+      assert.equal(out.statusCode, 200)
+      assert.equal(out.body.recovered_tasks.length, 1)
+      const rec = rows.find((r) => r.id === 'uns-1')
+      assert.equal(rec.status, 'rescheduled')
+      assert.ok(rec.start_time && rec.end_time)
+      assert.ok(new Date(rec.end_time).getTime() <= new Date(isoAt(day, '16:00')).getTime())
+    }
+  )
+
+  // 2) Deadline Change tightening + Delay Trigger via PATCH /api/v4?route=schedule/items/:id
+  await withMockSupabaseHttpServer(
+    [
+      { id: 't-late', user_id: 'u-1', title: 'Lab Writeup', task_type: 'study', start_time: isoAt(day, '18:00'), end_time: isoAt(day, '19:00'), deadline: isoAt(dayNext, '10:00'), duration_minutes: 60, priority: 2, flexibility: true, status: 'scheduled' },
+      { id: 't-wait', user_id: 'u-1', title: 'Code Review', task_type: 'task', start_time: isoAt(day, '11:30'), end_time: isoAt(day, '12:30'), duration_minutes: 60, priority: 3, flexibility: true, status: 'scheduled' },
+      { id: 't-delay', user_id: 'u-1', title: 'Client Call', task_type: 'meeting', start_time: isoAt(day, '10:00'), end_time: isoAt(day, '11:00'), duration_minutes: 60, priority: 1, flexibility: false, status: 'scheduled' },
+    ],
+    async (rows) => {
+      // Deadline tightened to 16:00 on day -> Lab Writeup (18:00-19:00) violates new deadline -> Cronos moves it before 16:00!
+      const reqDl = {
+        method: 'PATCH',
+        url: '/api/v4?route=schedule/items/t-late',
+        headers: { 'x-user-id': 'u-1', 'x-timezone': 'Asia/Kolkata', 'x-timezone-offset': '330' },
+        body: { deadline: isoAt(day, '16:00') },
+      }
+      const rDl = makeRes()
+      await v4Handler(reqDl, rDl.res)
+      assert.equal(rDl.out.statusCode, 200)
+      const movedLate = rows.find((r) => r.id === 't-late')
+      assert.ok(new Date(movedLate.end_time).getTime() <= new Date(isoAt(day, '16:00')).getTime())
+
+      // Delay Client Call by 120 minutes (now 12:00-13:00) -> collides with Code Review (11:30-12:30) -> moves Code Review cleanly!
+      const reqDelay = {
+        method: 'PATCH',
+        url: '/api/v4?route=schedule/items/t-delay',
+        headers: { 'x-user-id': 'u-1', 'x-timezone': 'Asia/Kolkata', 'x-timezone-offset': '330' },
+        body: { delay_minutes: 120 },
+      }
+      const rDelay = makeRes()
+      await v4Handler(reqDelay, rDelay.res)
+      assert.equal(rDelay.out.statusCode, 200)
+      const movedReview = rows.find((r) => r.id === 't-wait')
+      assert.notEqual(movedReview.start_time, isoAt(day, '11:30'))
+      const cStart = new Date(rows.find((r) => r.id === 't-delay').start_time).getTime()
+      const cEnd = new Date(rows.find((r) => r.id === 't-delay').end_time).getTime()
+      const wStart = new Date(movedReview.start_time).getTime()
+      const wEnd = new Date(movedReview.end_time).getTime()
+      assert.ok(!(wStart < cEnd && wEnd > cStart))
+
+      // Cancellation via DELETE /api/v4?route=schedule/items/t-delay runs recovery cleanly too
+      const reqDel = {
+        method: 'DELETE',
+        url: '/api/v4?route=schedule/items/t-delay',
+        headers: { 'x-user-id': 'u-1', 'x-timezone': 'Asia/Kolkata', 'x-timezone-offset': '330' },
+      }
+      const rDel = makeRes()
+      await v4Handler(reqDel, rDel.res)
+      assert.equal(rDel.out.statusCode, 200)
+      assert.ok(!rows.find((r) => r.id === 't-delay'))
+    }
+  )
+})
+
+test('Regression R7: Upstash Redis Distributed Lock/Idempotency + Pre-005 PGRST202 Metadata & Unschedulable Sync', async () => {
+  const day = futureDayStr(2)
+  const tz = makeDayTz(day, '05:30')
+  const redisStore = new Map()
+  const originalFetch = globalThis.fetch
+  const oldRUrl = process.env.UPSTASH_REDIS_REST_URL
+  const oldRTok = process.env.UPSTASH_REDIS_REST_TOKEN
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.local'
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'tok-up'
+
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).startsWith('https://mock-upstash.local')) {
+      const cmd = JSON.parse(opts.body)
+      const op = String(cmd[0]).toUpperCase()
+      if (op === 'GET') {
+        return { ok: true, status: 200, async json() { return { result: redisStore.get(cmd[1]) ?? null } } }
+      }
+      if (op === 'SET') {
+        const hasNx = cmd.includes('NX')
+        if (hasNx && redisStore.has(cmd[1])) return { ok: true, status: 200, async json() { return { result: null } } }
+        redisStore.set(cmd[1], cmd[2])
+        return { ok: true, status: 200, async json() { return { result: 'OK' } } }
+      }
+      if (op === 'EVAL') {
+        const key = cmd[3], expected = cmd[4]
+        if (redisStore.get(key) === expected) { redisStore.delete(key); return { ok: true, status: 200, async json() { return { result: 1 } } } }
+        return { ok: true, status: 200, async json() { return { result: 0 } } }
+      }
+    }
+    return originalFetch(url, opts)
+  }
+
+  try {
+    // Simulate Supabase returning PGRST202 ("Could not find function in schema cache")
+    const sbPre = createMockSupabase({
+      initialRows: [
+        { id: 'fix-d', user_id: 'u-1', title: 'Busy Day', task_type: 'class', start_time: isoAt(day, '06:00'), end_time: isoAt(day, '22:00'), priority: 1, flexibility: false, status: 'scheduled' },
+      ],
+      failOnRpc: (rpcName) => true, // Note: failOnOp won't trigger, RPC error message hits PGRST202
+    })
+    // Override rpc to return real PGRST202 error code
+    sbPre.rpc = async (name) => ({ data: null, error: { code: 'PGRST202', message: `Could not find the function public.${name} in the schema cache` } })
+
+    let count = 0
+    const res1 = await withUserLockJS(sbPre, 'u-1', 'redis-idem-1', async () => {
+      count++
+      return saveExtractedTasks(
+        sbPre,
+        'u-1',
+        [
+          { title: 'Evening Prep', task_type: 'study', duration_minutes: 60, priority: 2, splittable: false, depends_on: ['Busy Day'], preferred_period: 'evening' },
+          { title: 'Too Big For Deadline', task_type: 'assignment', duration_minutes: 120, deadline: isoAt(day, '22:00'), priority: 1 },
+        ],
+        tz
+      )
+    })
+    // Repeated request replays idempotently from Upstash Redis!
+    const res2 = await withUserLockJS(sbPre, 'u-1', 'redis-idem-1', async () => {
+      count++
+      return res1
+    })
+    assert.equal(count, 1)
+    assert.equal(res1.saved.length, 1)
+    assert.equal(res2.saved.length, 1)
+    assert.equal(res1.unschedulable.length, 1)
+
+    // Verify fetchRawActiveScheduleItems restores BOTH metadata & recoverable unschedulable item pre-005
+    const fetched = await fetchRawActiveScheduleItems(sbPre, 'u-1')
+    const prep = fetched.find((f) => f.title === 'Evening Prep')
+    const unsched = fetched.find((f) => f.title === 'Too Big For Deadline')
+    assert.ok(prep)
+    assert.equal(prep.splittable, false)
+    assert.deepEqual(prep.depends_on, ['Busy Day'])
+    assert.equal(prep.preferred_period, 'evening')
+    assert.ok(unsched)
+    assert.equal(unsched.status, 'unschedulable')
+    assert.equal(unsched.original_duration_minutes, 120)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env.UPSTASH_REDIS_REST_URL = oldRUrl
+    process.env.UPSTASH_REDIS_REST_TOKEN = oldRTok
+  }
 })

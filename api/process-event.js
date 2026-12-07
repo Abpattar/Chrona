@@ -143,7 +143,7 @@ export default async function handler(req, res) {
     const tzCtx = getTimezoneContext(req)
     await insertIntoSupabase(extractedData, userId)
 
-    const scheduledRes = await withUserLockJS(userId, null, () =>
+    const scheduledRes = await withUserLockJS(getSupabase(), userId, null, () =>
       saveExtractedTasks(
         getSupabase(),
         userId,

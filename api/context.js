@@ -5,6 +5,7 @@ import {
   getSupabase,
   enrichScheduleItem,
   deduplicateScheduleItems,
+  fetchRawActiveScheduleItems,
 } from './_lib/chrona.js'
 
 export default async function handler(req, res) {
@@ -22,15 +23,9 @@ export default async function handler(req, res) {
 
   if (supabase) {
     try {
-      const { data } = await supabase
-        .from('schedule_items')
-        .select('*')
-        .eq('user_id', userId)
-        .neq('status', 'cancelled')
-        .order('start_time', { ascending: true })
-
-      if (data && data.length > 0) {
-        items = data.map(enrichScheduleItem)
+      const rawItems = await fetchRawActiveScheduleItems(supabase, userId)
+      if (rawItems.length > 0) {
+        items = rawItems
       } else {
         const { data: evts } = await supabase
           .from('events')

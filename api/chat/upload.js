@@ -140,7 +140,7 @@ export default async function handler(req, res) {
       fixedConflicts,
       cronosRepair,
       validation,
-    } = await withUserLockJS(userId, null, async () => {
+    } = await withUserLockJS(supabase, userId, null, async () => {
       const resSave = await saveExtractedTasks(supabase, userId, extractedTasks, tzCtx)
       let rep = null
       if (resSave.saved.some((s) => isFixedCommitmentJS(s)) || resSave.fixedConflicts?.length > 0) {
