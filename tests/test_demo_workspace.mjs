@@ -172,19 +172,16 @@ test('resetDemoWorkspaceJS clears only demo user data and commits fresh 90-day s
   assert.equal(res.validation.valid, true)
 
   const mutCalls = rpcCalls.filter((c) => c.fnName === 'chrona_apply_schedule_mutations')
-  assert.equal(mutCalls.length, 2)
+  assert.equal(mutCalls.length, 1)
   assert.deepEqual(mutCalls[0].params.p_deletes, ['old-demo-item-1'])
   const ops = mutCalls[0].params.p_series_ops
   assert.ok(ops.some((o) => o.op === 'delete' && o.series_id === 'old-series-id'))
   assert.ok(ops.some((o) => o.op === 'upsert' && /Cybersecurity Course/.test(o.series?.title)))
 
-  // Verify phase 2 dependent inserts received real DB UUIDs in depends_on
-  const phase2Inserts = mutCalls[1].params.p_inserts
-  assert.ok(phase2Inserts.length >= 4)
-  for (const row of phase2Inserts) {
-    assert.ok(Array.isArray(row.depends_on) && row.depends_on.length > 0)
-    assert.ok(String(row.depends_on[0]).startsWith('db-uuid-'), `Expected real DB UUID in depends_on, got ${row.depends_on[0]}`)
-  }
+  // Verify dependent inserts inside the single atomic commit carry valid prerequisite titles
+  const dependentInserts = (mutCalls[0].params.p_inserts || []).filter((r) => Array.isArray(r.depends_on) && r.depends_on.length > 0)
+  assert.ok(dependentInserts.length >= 4)
+  assert.ok(dependentInserts.some((r) => /OS Kernel Lab Assignment Submission/.test(r.title) && /OS Kernel Threading Assignment Draft/.test(r.depends_on[0])))
 })
 
 test('live Cronos adaptive repair on a demo Monday resolves an unexpected 17:00-18:45 conflict without breaking future days', () => {

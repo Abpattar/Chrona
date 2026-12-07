@@ -939,38 +939,22 @@ export async function resetDemoWorkspaceJS(supabase, userId, tzCtx, { clearExist
 
     const plan = buildDemoWorkspacePlan(effectiveTz, userId)
     const seriesOps = [...deleteSeriesOps, ...plan.seriesList.map((s) => makeSeriesUpsertOp(s))]
-    const batch1Inserts = [...plan.materializedWindowInserts, ...plan.phase1Items]
+    const titleByKey = new Map(
+      plan.phase1Items.filter((p) => p?._demo_key).map((p) => [p._demo_key, p.title])
+    )
+    const resolvedPhase2 = plan.phase2Defs.map(({ row, dependsOnKeys }) => ({
+      ...row,
+      depends_on: dependsOnKeys.map((k) => titleByKey.get(k) || k),
+    }))
+    const allInserts = [...plan.materializedWindowInserts, ...plan.phase1Items, ...resolvedPhase2]
 
-    const keyByMatch = new Map()
-    const mut1 = await applyScheduleMutationsAtomicJS(supabase, userId, {
-      inserts: batch1Inserts,
+    // Execute full demo clear + series upsert + 90-day seed in ONE atomic fenced PostgreSQL transaction
+    const mut = await applyScheduleMutationsAtomicJS(supabase, userId, {
+      inserts: allInserts,
       deletes: deleteIds,
       seriesOps,
       lockKey: `user:${userId}`,
     })
-
-    // Resolve real inserted PostgreSQL UUIDs for phase-1 prerequisite tasks so phase-2 depends_on links use true DB IDs
-    for (const insertedRow of mut1.inserted || []) {
-      const matched = plan.phase1Items.find(
-        (p) => p.title === insertedRow.title && p.start_time === insertedRow.start_time
-      )
-      if (matched?._demo_key) {
-        keyByMatch.set(matched._demo_key, insertedRow.id)
-      }
-    }
-
-    const phase2Inserts = plan.phase2Defs.map(({ row, dependsOnKeys }) => ({
-      ...row,
-      depends_on: dependsOnKeys.map((k) => keyByMatch.get(k) || k),
-    }))
-
-    let mut2 = { inserted: [] }
-    if (phase2Inserts.length > 0) {
-      mut2 = await applyScheduleMutationsAtomicJS(supabase, userId, {
-        inserts: phase2Inserts,
-        lockKey: `user:${userId}`,
-      })
-    }
 
     return {
       success: true,
@@ -978,10 +962,10 @@ export async function resetDemoWorkspaceJS(supabase, userId, tzCtx, { clearExist
       today: plan.todayStr,
       horizon_end: plan.horizonEndStr,
       series_count: plan.seriesList.length,
-      inserted_count: (mut1.inserted?.length || 0) + (mut2.inserted?.length || 0),
+      inserted_count: mut.inserted?.length || 0,
       projected_90_day_count: plan.stats.projected90Count,
       validation: plan.validation,
-      transaction: mut1.transaction || 'postgres_rpc_atomic',
+      transaction: mut.transaction || 'postgres_rpc_atomic',
     }
   })
 
