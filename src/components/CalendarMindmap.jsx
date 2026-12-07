@@ -11,7 +11,10 @@ import {
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import dayjs from 'dayjs'
+import isoWeek from 'dayjs/plugin/isoWeek'
 import { api } from '../lib/api'
+
+dayjs.extend(isoWeek)
 
 // ── Pin Board Themes ──────────────────────────────────────────────────────────
 export function getNodeTheme(item) {
@@ -108,20 +111,57 @@ export function getNodeTheme(item) {
   }
 }
 
-// ── Background Column Zone Frame ───────────────────────────────────────────
-function BoardZoneNode({ data }) {
-  const { width, height, accentColor } = data
+function FourWayHandles() {
+  const hidden = '!opacity-0 !w-2 !h-2 !border-0 !bg-transparent pointer-events-none'
+  return (
+    <>
+      <Handle id="tgt-t" type="target" position={Position.Top} className={hidden} />
+      <Handle id="tgt-r" type="target" position={Position.Right} className={hidden} />
+      <Handle id="tgt-b" type="target" position={Position.Bottom} className={hidden} />
+      <Handle id="tgt-l" type="target" position={Position.Left} className={hidden} />
+      <Handle id="src-t" type="source" position={Position.Top} className={hidden} />
+      <Handle id="src-r" type="source" position={Position.Right} className={hidden} />
+      <Handle id="src-b" type="source" position={Position.Bottom} className={hidden} />
+      <Handle id="src-l" type="source" position={Position.Left} className={hidden} />
+    </>
+  )
+}
+
+// ── Central Mind Map Core Hub Node ────────────────────────────────────────────
+function CenterHubNode({ data }) {
+  const { title, subtitle, count, totalHours, completedCount } = data
   return (
     <div
-      className="rounded-3xl pointer-events-none backdrop-blur-xs"
+      className="relative w-[216px] px-5 py-4 rounded-[28px] text-center select-none cursor-grab active:cursor-grabbing backdrop-blur-2xl"
       style={{
-        width: `${width}px`,
-        height: `${height}px`,
-        background: 'linear-gradient(180deg, rgba(255, 255, 255, 0.015) 0%, rgba(18, 16, 30, 0.15) 100%)',
-        border: `1px dashed ${accentColor}24`,
-        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04)',
+        background: 'radial-gradient(circle at 50% 25%, rgba(88, 28, 135, 0.55), rgba(20, 18, 34, 0.96) 75%)',
+        border: '1px solid rgba(192, 132, 252, 0.45)',
+        boxShadow: '0 0 42px rgba(168, 85, 247, 0.28), 0 18px 40px rgba(0,0,0,0.7)',
       }}
-    />
+    >
+      <FourWayHandles />
+      <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-purple-500/20 border border-purple-400/35 text-[9px] font-mono uppercase tracking-[0.18em] text-purple-200 mb-1.5">
+        <span>◈</span>
+        <span>Chrona Core</span>
+      </div>
+      <h3 className="text-sm font-bold tracking-wide text-white">{title}</h3>
+      <p className="text-[11px] font-mono text-neutral-300 mt-0.5">{subtitle}</p>
+      <div className="mt-2 pt-2 border-t border-white/10 flex items-center justify-center gap-2 text-[10px] font-mono">
+        <span className="text-cyan-300">{count} {count === 1 ? 'task' : 'tasks'}</span>
+        {totalHours > 0 && (
+          <>
+            <span className="text-neutral-500">·</span>
+            <span className="text-amber-300">{totalHours}h</span>
+          </>
+        )}
+        {completedCount > 0 && (
+          <>
+            <span className="text-neutral-500">·</span>
+            <span className="text-emerald-400">✓ {completedCount}</span>
+          </>
+        )}
+      </div>
+    </div>
   )
 }
 
@@ -143,17 +183,17 @@ function ScheduleTaskNode({ data }) {
 
   return (
     <div
-      className="relative px-4 py-3.5 w-[256px] rounded-2xl transition-all duration-200 hover:scale-[1.02] hover:z-30 group cursor-grab active:cursor-grabbing backdrop-blur-2xl"
+      className="relative px-3.5 py-3 w-[228px] rounded-2xl transition-all duration-200 hover:scale-[1.03] hover:z-30 group cursor-grab active:cursor-grabbing backdrop-blur-2xl"
       style={{
         background: theme.cardBg,
         border: `1px solid ${theme.border}`,
-        boxShadow: `${theme.glow}, 0 20px 40px rgba(0,0,0,0.65)`,
+        boxShadow: `${theme.glow}, 0 14px 30px rgba(0,0,0,0.55)`,
       }}
     >
-      <Handle type="target" position={Position.Top} className="!opacity-0 !w-2 !h-2" />
+      <FourWayHandles />
 
       {/* Top Header Row: Status badge pill and delete action */}
-      <div className="flex items-center justify-between gap-1.5 mb-2">
+      <div className="flex items-center justify-between gap-1.5 mb-1.5">
         <span
           className="text-[9px] font-mono font-bold tracking-wider px-2 py-0.5 rounded-full flex items-center gap-1 uppercase"
           style={{ 
@@ -179,18 +219,18 @@ function ScheduleTaskNode({ data }) {
       </div>
 
       {/* Title with App Typography */}
-      <h4 className={`text-sm font-sans font-bold leading-snug line-clamp-2 ${theme.textStyle}`}>
+      <h4 className={`text-[13px] font-sans font-semibold leading-snug line-clamp-2 ${theme.textStyle}`}>
         {item.title}
       </h4>
 
       {/* Date & Duration Info */}
       <div
-        className="mt-2.5 pt-2 flex flex-col gap-1 text-[10px] font-mono"
+        className="mt-2 pt-1.5 flex flex-col gap-1 text-[10px] font-mono"
         style={{ borderTop: '1px solid rgba(255,255,255,0.07)' }}
       >
         {hasStartTime ? (
           <div className="flex items-center justify-between text-neutral-300">
-            <span className="font-semibold tracking-tight">
+            <span className="font-medium tracking-tight">
               {startDay.format('h:mm A')} – {endDay ? endDay.format('h:mm A') : 'TBD'}
             </span>
             <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-white/5 border border-white/10 text-neutral-300">
@@ -216,7 +256,7 @@ function ScheduleTaskNode({ data }) {
 
       {/* Action Buttons matching Today & Week views */}
       <div
-        className="mt-2.5 pt-2 flex items-center gap-1.5"
+        className="mt-2 pt-1.5 flex items-center gap-1.5"
         style={{ borderTop: '1px solid rgba(255,255,255,0.07)' }}
       >
         {item.status !== 'completed' && (
@@ -235,7 +275,7 @@ function ScheduleTaskNode({ data }) {
             e.stopPropagation()
             if (onReschedule) onReschedule(item.id)
           }}
-          className="py-1 px-3 rounded-full text-[10px] font-medium text-neutral-300 bg-white/5 hover:bg-white/10 border border-white/10 transition-all active:scale-95"
+          className="py-1 px-2.5 rounded-full text-[10px] font-medium text-neutral-300 bg-white/5 hover:bg-white/10 border border-white/10 transition-all active:scale-95"
           title="Move slot"
         >
           ↻ Move
@@ -246,43 +286,42 @@ function ScheduleTaskNode({ data }) {
               e.stopPropagation()
               onExplain(item)
             }}
-            className="py-1 px-2.5 rounded-full text-[10px] font-medium text-neutral-300 bg-white/5 hover:bg-white/10 border border-white/10 transition-all active:scale-95"
+            className="py-1 px-2 rounded-full text-[10px] font-medium text-neutral-300 bg-white/5 hover:bg-white/10 border border-white/10 transition-all active:scale-95"
             title="Reasoning"
           >
             💡
           </button>
         )}
       </div>
-
-      <Handle type="source" position={Position.Bottom} className="!opacity-0 !w-2 !h-2" />
     </div>
   )
 }
 
-// ── Frosted Day Column Header Node ─────────────────────────────────────────
+// ── Frosted Branch Spoke Header Node ───────────────────────────────────────────
 function DateBranchNode({ data }) {
-  const { dateLabel, dayName, count, totalDuration, isToday, isPending } = data
-  const accentColor = isToday ? '#38bdf8' : isPending ? '#c084fc' : '#fbbf24'
+  const { dateLabel, dayName, count, totalDuration, accentColor: customAccent, icon } = data
+  const accentColor = customAccent || '#fbbf24'
 
   return (
     <div
-      className="relative px-4 py-3 rounded-2xl w-[256px] text-center select-none cursor-grab active:cursor-grabbing backdrop-blur-2xl"
+      className="relative px-4 py-2.5 rounded-2xl w-[186px] text-center select-none cursor-grab active:cursor-grabbing backdrop-blur-2xl"
       style={{
-        background: 'linear-gradient(160deg, rgba(22, 24, 34, 0.92), rgba(12, 14, 20, 0.96))',
-        border: `1px solid ${accentColor}35`,
-        boxShadow: `0 0 20px ${accentColor}14, 0 16px 32px rgba(0,0,0,0.65)`,
+        background: 'linear-gradient(160deg, rgba(22, 24, 34, 0.9), rgba(12, 14, 20, 0.95))',
+        border: `1px solid ${accentColor}40`,
+        boxShadow: `0 0 22px ${accentColor}16, 0 12px 26px rgba(0,0,0,0.6)`,
       }}
     >
+      <FourWayHandles />
       <div className="flex items-center justify-center gap-1.5">
         <span className="text-xs" style={{ color: accentColor }}>
-          {isPending ? '⏳' : isToday ? '✧' : '◈'}
+          {icon || '◈'}
         </span>
-        <span className="font-sans text-xs font-bold uppercase tracking-wider text-white">
+        <span className="font-sans text-xs font-bold tracking-wide text-white truncate">
           {dayName}
         </span>
       </div>
-      <div className="mt-1 flex items-center justify-center gap-2 text-[10px] font-mono">
-        <span className="text-neutral-400">{dateLabel}</span>
+      <div className="mt-1 flex items-center justify-center gap-1.5 text-[10px] font-mono">
+        {dateLabel && <span className="text-neutral-400">{dateLabel}</span>}
         <span
           className="px-2 py-0.5 rounded-full text-[9px] font-semibold"
           style={{
@@ -295,20 +334,102 @@ function DateBranchNode({ data }) {
           {totalDuration > 0 ? ` · ${Math.round((totalDuration / 60) * 10) / 10}h` : ''}
         </span>
       </div>
-      <Handle type="source" position={Position.Bottom} className="!opacity-0 !w-2 !h-2" />
     </div>
   )
 }
 
 const nodeTypes = {
-  boardZoneNode: BoardZoneNode,
+  centerHubNode: CenterHubNode,
   dateBranchNode: DateBranchNode,
   scheduleTaskNode: ScheduleTaskNode,
 }
 
-// ── Pin-Board 2D Grid Layout Generator ────────────────────────────────────────
-function buildPinBoardLayout(
+function pickRadialHandles(fromCenter, toCenter) {
+  const dx = toCenter.x - fromCenter.x
+  const dy = toCenter.y - fromCenter.y
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0
+      ? { sourceHandle: 'src-r', targetHandle: 'tgt-l' }
+      : { sourceHandle: 'src-l', targetHandle: 'tgt-r' }
+  }
+  return dy >= 0
+    ? { sourceHandle: 'src-b', targetHandle: 'tgt-t' }
+    : { sourceHandle: 'src-t', targetHandle: 'tgt-b' }
+}
+
+function classifyMindMapBranch(item) {
+  const tt = String(item.task_type || '').toLowerCase()
+  const title = String(item.title || '').toLowerCase()
+  if (/wake|breakfast|dinner|sleep|wind-down|lunch|meal/.test(title) || ['routine', 'meal'].includes(tt)) {
+    return { key: 'routines', label: 'Daily Routines', icon: '☀', accentColor: '#fbbf24' }
+  }
+  if (/college|class|lecture|programming|exam|lab/.test(title) || ['class', 'exam'].includes(tt)) {
+    return { key: 'academics', label: 'Classes & Exams', icon: '◈', accentColor: '#f8fafc' }
+  }
+  if (/cybersecurity|study|assignment|revision|learning|prep|workshop|hackathon|ctf|presentation|review/.test(title) || ['study', 'work'].includes(tt)) {
+    return { key: 'growth', label: 'Study & Projects', icon: '✦', accentColor: '#38bdf8' }
+  }
+  if (/gym|workout|run|walk|doctor|dental|vision|health|appointment/.test(title) || ['gym', 'workout', 'appointment'].includes(tt)) {
+    return { key: 'health', label: 'Health & Fitness', icon: '⚡', accentColor: '#34d399' }
+  }
+  return { key: 'life', label: 'Life & Social', icon: '❖', accentColor: '#c084fc' }
+}
+
+function resolveNodeOverlaps(boxes, fixedIds = new Set()) {
+  const padX = 28
+  const padY = 24
+  for (let iter = 0; iter < 24; iter++) {
+    let moved = false
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i]
+        const b = boxes[j]
+        const overlapX = (a.w + b.w) / 2 + padX - Math.abs(b.cx - a.cx)
+        const overlapY = (a.h + b.h) / 2 + padY - Math.abs(b.cy - a.cy)
+        if (overlapX > 0 && overlapY > 0) {
+          moved = true
+          const aFixed = fixedIds.has(a.id)
+          const bFixed = fixedIds.has(b.id)
+          let dx = b.cx - a.cx
+          let dy = b.cy - a.cy
+          if (Math.abs(dx) < 1 && Math.abs(dy) < 1) {
+            dx = 1
+            dy = 0.5
+          }
+          if (overlapX < overlapY) {
+            const shift = overlapX + 2
+            const dir = dx >= 0 ? 1 : -1
+            if (!aFixed && !bFixed) {
+              a.cx -= (dir * shift) / 2
+              b.cx += (dir * shift) / 2
+            } else if (aFixed && !bFixed) {
+              b.cx += dir * shift
+            } else if (!aFixed && bFixed) {
+              a.cx -= dir * shift
+            }
+          } else {
+            const shift = overlapY + 2
+            const dir = dy >= 0 ? 1 : -1
+            if (!aFixed && !bFixed) {
+              a.cy -= (dir * shift) / 2
+              b.cy += (dir * shift) / 2
+            } else if (aFixed && !bFixed) {
+              b.cy += dir * shift
+            } else if (!aFixed && bFixed) {
+              a.cy -= dir * shift
+            }
+          }
+        }
+      }
+    }
+    if (!moved) break
+  }
+}
+
+// ── Center-Outward Radial Mind Map Layout Generator ───────────────────────────
+function buildRadialMindMapLayout(
   items,
+  filterMode,
   { onComplete, onReschedule, onDelete, onExplain }
 ) {
   const nodes = []
@@ -316,169 +437,242 @@ function buildPinBoardLayout(
 
   if (!items.length) return { nodes, edges }
 
-  // Group items by local YYYY-MM-DD or 'pending'
-  const groups = {}
-  items.forEach((item) => {
-    let key = 'pending'
-    const sTime = item.start_time || item.event_datetime
-    if (sTime) {
-      key = dayjs(sTime).format('YYYY-MM-DD')
-    }
-    if (!groups[key]) groups[key] = []
-    groups[key].push(item)
+  const sortedItems = items.slice().sort((a, b) => {
+    const aTime = a.start_time || a.event_datetime
+    const bTime = b.start_time || b.event_datetime
+    if (!aTime) return 1
+    if (!bTime) return -1
+    return dayjs(aTime).diff(dayjs(bTime))
   })
 
-  const dateKeys = Object.keys(groups).filter((k) => k !== 'pending').sort()
-  if (groups.pending?.length) dateKeys.unshift('pending')
+  // Group by day spokes for multi-day views ('week' / 'all'), or by semantic category spokes for focused views
+  const uniqueDayKeys = Array.from(
+    new Set(sortedItems.map((i) => (i.start_time || i.event_datetime ? dayjs(i.start_time || i.event_datetime).format('YYYY-MM-DD') : 'pending')))
+  )
+  const useDayBranches = (filterMode === 'week' || filterMode === 'all') && uniqueDayKeys.length > 1
 
-  const numGroups = dateKeys.length
-  const colsPerRow = numGroups <= 2 ? numGroups : numGroups <= 6 ? 3 : 4
-  const cardWidth = 256
-  const zonePadX = 14
-  const colSpacingX = cardWidth + zonePadX * 2 + 28 // 312px
-  const headerHeight = 76
-  const rowGapY = 56
-
-  let currentRowY = 0
-  for (let rowStart = 0; rowStart < numGroups; rowStart += colsPerRow) {
-    const rowKeys = dateKeys.slice(rowStart, rowStart + colsPerRow)
-    let maxRowHeight = headerHeight
-
-    rowKeys.forEach((dateKey, colIdx) => {
-      const isPending = dateKey === 'pending'
-      const branchItems = groups[dateKey]
-      const branchDate = isPending ? null : dayjs(dateKey)
-      const isToday = branchDate ? branchDate.isSame(dayjs(), 'day') : false
-
-      const colX = colIdx * colSpacingX
-      const dateNodeId = `date-${dateKey}`
-      const accentColor = isToday ? '#38bdf8' : isPending ? '#c084fc' : '#fbbf24'
-
-      const sortedBranchItems = branchItems.slice().sort((a, b) => {
-        const aTime = a.start_time || a.event_datetime
-        const bTime = b.start_time || b.event_datetime
-        if (!aTime) return 1
-        if (!bTime) return -1
-        return dayjs(aTime).diff(dayjs(bTime))
-      })
-
-      let totalDur = 0
-      sortedBranchItems.forEach((i) => {
-        totalDur += Number(i.duration_minutes || 60)
-      })
-
-      // Calculate each card's dynamic Y position and height so cards NEVER clip or overlap
-      let currentCardY = currentRowY + headerHeight + 16
-      const taskPositions = []
-
-      sortedBranchItems.forEach((task, taskIdx) => {
-        const taskId = `task-${task.id || `${dateKey}-${taskIdx}`}`
-        const taskY = currentCardY
-
-        // Accurate height estimate based on content lines and buffer chips
-        const hasNote = Boolean(task.completion_note || task.reschedule_reason || task.transition_reason)
-        const isLongTitle = (task.title || '').length > 22
-        const cardHeight = 178 + (hasNote ? 36 : 0) + (isLongTitle ? 20 : 0)
-
-        taskPositions.push({ taskId, taskY, task, cardHeight })
-        currentCardY += cardHeight + 24 // Guaranteed 24px vertical breathing gap between cards
-      })
-
-      const colHeight = sortedBranchItems.length > 0
-        ? (currentCardY - currentRowY + 12)
-        : (headerHeight + 28)
-
-      // Background zone frame around this day's pinned column
-      nodes.push({
-        id: `zone-${dateKey}`,
-        type: 'boardZoneNode',
-        position: { x: colX - zonePadX, y: currentRowY - 14 },
-        data: {
-          width: cardWidth + zonePadX * 2,
-          height: colHeight,
-          accentColor,
-        },
-        draggable: false,
-        selectable: false,
-        zIndex: -10,
-      })
-
-      nodes.push({
-        id: dateNodeId,
-        type: 'dateBranchNode',
-        position: { x: colX, y: currentRowY },
-        data: {
-          dateLabel: isPending ? 'Flexible' : branchDate.format('MMM D, YYYY'),
-          dayName: isPending ? 'Pending' : isToday ? 'Today' : branchDate.format('dddd'),
-          count: sortedBranchItems.length,
-          totalDuration: totalDur,
-          isToday,
-          isPending,
-        },
-        draggable: true,
-        zIndex: 5,
-      })
-
-      const threadColor = isToday
-        ? 'rgba(56, 189, 248, 0.55)'
-        : isPending
-        ? 'rgba(192, 132, 252, 0.55)'
-        : 'rgba(251, 191, 36, 0.45)'
-
-      taskPositions.forEach(({ taskId, taskY, task }, taskIdx) => {
-        nodes.push({
-          id: taskId,
-          type: 'scheduleTaskNode',
-          position: { x: colX, y: taskY },
-          data: {
-            item: task,
-            onComplete,
-            onReschedule,
-            onDelete,
-            onExplain,
-          },
-          draggable: true,
-          zIndex: 10,
+  const branchesMap = new Map()
+  if (useDayBranches) {
+    // Keep Mind Map clean by grouping up to 7 upcoming active day spokes smoothly
+    const cappedKeys = uniqueDayKeys.slice(0, 7)
+    const allowedSet = new Set(cappedKeys)
+    sortedItems.forEach((item) => {
+      const k = item.start_time || item.event_datetime ? dayjs(item.start_time || item.event_datetime).format('YYYY-MM-DD') : 'pending'
+      if (!allowedSet.has(k)) return
+      if (!branchesMap.has(k)) {
+        const isPending = k === 'pending'
+        const dObj = isPending ? null : dayjs(k)
+        const isToday = dObj ? dObj.isSame(dayjs(), 'day') : false
+        branchesMap.set(k, {
+          key: k,
+          dayName: isPending ? 'Pending' : isToday ? 'Today' : dObj.format('dddd'),
+          dateLabel: isPending ? 'Flexible' : dObj.format('MMM D'),
+          accentColor: isToday ? '#38bdf8' : isPending ? '#c084fc' : '#fbbf24',
+          icon: isToday ? '✧' : isPending ? '⏳' : '◈',
+          items: [],
         })
-
-        const sourceId =
-          taskIdx === 0
-            ? dateNodeId
-            : `task-${sortedBranchItems[taskIdx - 1].id || `${dateKey}-${taskIdx - 1}`}`
-
-        edges.push({
-          id: `pin-thread-${sourceId}-${taskId}`,
-          source: sourceId,
-          target: taskId,
-          type: 'smoothstep',
-          style: {
-            stroke: threadColor,
-            strokeWidth: 1.5,
-            opacity: 0.65,
-          },
-        })
-      })
-
-      if (colHeight > maxRowHeight) maxRowHeight = colHeight
+      }
+      branchesMap.get(k).items.push(item)
     })
-
-    currentRowY += maxRowHeight + rowGapY
+  } else {
+    sortedItems.forEach((item) => {
+      const cat = classifyMindMapBranch(item)
+      if (!branchesMap.has(cat.key)) {
+        branchesMap.set(cat.key, {
+          key: cat.key,
+          dayName: cat.label,
+          dateLabel: null,
+          accentColor: cat.accentColor,
+          icon: cat.icon,
+          items: [],
+        })
+      }
+      branchesMap.get(cat.key).items.push(item)
+    })
   }
 
-  // Explicit task dependency strings
-  items.forEach((task) => {
+  const branches = [...branchesMap.values()]
+  const renderedItems = branches.flatMap((b) => b.items)
+  const totalDurMin = renderedItems.reduce((acc, i) => acc + Number(i.duration_minutes || 60), 0)
+  const completedCount = renderedItems.filter((i) => i.status === 'completed').length
+
+  const hubTitleMap = {
+    today: "Today's Focus",
+    week: 'Weekly Map',
+    pending: 'Flexible Queue',
+    critical: 'Priority Focus',
+    completed: 'Completed',
+    all: 'Upcoming Horizon',
+  }
+  const todayLabel = filterMode === 'today'
+    ? dayjs().format('ddd, MMM D')
+    : `${branches.length} ${branches.length === 1 ? 'branch' : 'branches'}`
+
+  const hubW = 216
+  const hubH = 108
+  const branchW = 186
+  const branchH = 56
+  const taskW = 228
+  const taskH = 148
+
+  const boxes = [
+    { id: 'hub-center', type: 'center', cx: 0, cy: 0, w: hubW, h: hubH },
+  ]
+  const fixedIds = new Set(['hub-center'])
+
+  const branchCount = Math.max(1, branches.length)
+  // Slight angular offset makes 4-way & 6-way constellations spread cleanly across landscape viewports
+  const startAngle = branchCount % 2 === 0 ? -Math.PI / 2 + Math.PI / branchCount : -Math.PI / 2
+  const r1x = branchCount <= 3 ? 320 : 350
+  const r1y = branchCount <= 3 ? 210 : 250
+
+  branches.forEach((br, bIdx) => {
+    const angle = startAngle + (bIdx * 2 * Math.PI) / branchCount
+    const bx = Math.cos(angle) * r1x
+    const by = Math.sin(angle) * r1y
+    const branchId = `branch-${br.key}`
+    br._nodeId = branchId
+    br._center = { x: bx, y: by }
+
+    boxes.push({ id: branchId, type: 'branch', cx: bx, cy: by, w: branchW, h: branchH, branch: br })
+
+    // Fan leaf tasks cleanly outward from the branch inside its angular sector
+    const leafCount = br.items.length
+    const sectorSpan = Math.min((2 * Math.PI) / branchCount * 0.88, Math.max(0.45, leafCount * 0.34))
+    br._leafPositions = []
+
+    br.items.forEach((task, tIdx) => {
+      const offsetFrac = leafCount === 1 ? 0 : tIdx / (leafCount - 1) - 0.5
+      const leafAngle = angle + offsetFrac * sectorSpan
+      // Stagger alternating distances & wrap onto outer arcs if branch holds >3 tasks
+      const tier = Math.floor(tIdx / 4)
+      const stagger = leafCount >= 3 && tIdx % 2 === 1 ? 85 : 0
+      const rx = 680 + tier * 260 + stagger
+      const ry = 460 + tier * 190 + stagger * 0.72
+      const tx = Math.cos(leafAngle) * rx
+      const ty = Math.sin(leafAngle) * ry
+      const taskId = `task-${task.id || `${br.key}-${tIdx}`}`
+      const hasNote = Boolean(task.completion_note || task.reschedule_reason)
+      const h = taskH + (hasNote ? 24 : 0)
+
+      boxes.push({ id: taskId, type: 'task', cx: tx, cy: ty, w: taskW, h, task, branch: br })
+      br._leafPositions.push(taskId)
+    })
+  })
+
+  // Guarantee zero visual overlaps across every branch & leaf card
+  resolveNodeOverlaps(boxes, fixedIds)
+
+  const boxById = new Map(boxes.map((b) => [b.id, b]))
+
+  nodes.push({
+    id: 'hub-center',
+    type: 'centerHubNode',
+    position: { x: -hubW / 2, y: -hubH / 2 },
+    data: {
+      title: hubTitleMap[filterMode] || 'Schedule Hub',
+      subtitle: todayLabel,
+      count: renderedItems.length,
+      totalHours: Math.round((totalDurMin / 60) * 10) / 10,
+      completedCount,
+    },
+    draggable: true,
+    zIndex: 20,
+  })
+
+  branches.forEach((br) => {
+    const bBox = boxById.get(br._nodeId)
+    const bTotalDur = br.items.reduce((acc, i) => acc + Number(i.duration_minutes || 60), 0)
+
+    nodes.push({
+      id: br._nodeId,
+      type: 'dateBranchNode',
+      position: { x: bBox.cx - bBox.w / 2, y: bBox.cy - bBox.h / 2 },
+      data: {
+        dayName: br.dayName,
+        dateLabel: br.dateLabel,
+        count: br.items.length,
+        totalDuration: bTotalDur,
+        accentColor: br.accentColor,
+        icon: br.icon,
+      },
+      draggable: true,
+      zIndex: 12,
+    })
+
+    const hubToBranchHandles = pickRadialHandles({ x: 0, y: 0 }, { x: bBox.cx, y: bBox.cy })
+    edges.push({
+      id: `spoke-hub-${br._nodeId}`,
+      source: 'hub-center',
+      target: br._nodeId,
+      sourceHandle: hubToBranchHandles.sourceHandle,
+      targetHandle: hubToBranchHandles.targetHandle,
+      type: 'default',
+      style: {
+        stroke: br.accentColor,
+        strokeWidth: 2,
+        opacity: 0.55,
+      },
+    })
+
+    br._leafPositions.forEach((taskId) => {
+      const tBox = boxById.get(taskId)
+      nodes.push({
+        id: taskId,
+        type: 'scheduleTaskNode',
+        position: { x: tBox.cx - tBox.w / 2, y: tBox.cy - tBox.h / 2 },
+        data: {
+          item: tBox.task,
+          onComplete,
+          onReschedule,
+          onDelete,
+          onExplain,
+        },
+        draggable: true,
+        zIndex: 10,
+      })
+
+      const brToTaskHandles = pickRadialHandles({ x: bBox.cx, y: bBox.cy }, { x: tBox.cx, y: tBox.cy })
+      edges.push({
+        id: `spoke-${br._nodeId}-${taskId}`,
+        source: br._nodeId,
+        target: taskId,
+        sourceHandle: brToTaskHandles.sourceHandle,
+        targetHandle: brToTaskHandles.targetHandle,
+        type: 'default',
+        style: {
+          stroke: br.accentColor,
+          strokeWidth: 1.5,
+          opacity: 0.45,
+        },
+      })
+    })
+  })
+
+  // Explicit task dependency links
+  renderedItems.forEach((task) => {
     const deps = task.dependencies || task.depends_on || []
     if (Array.isArray(deps)) {
-      deps.forEach((depId) => {
-        const depTaskId = `task-${depId}`
+      deps.forEach((depRef) => {
+        const depMatch = renderedItems.find(
+          (cand) =>
+            String(cand.id) === String(depRef) ||
+            String(cand.title || '').trim().toLowerCase() === String(depRef || '').trim().toLowerCase()
+        )
+        const depTaskId = depMatch ? `task-${depMatch.id}` : `task-${depRef}`
         const targetTaskId = `task-${task.id}`
-        if (nodes.some((n) => n.id === depTaskId) && nodes.some((n) => n.id === targetTaskId)) {
+        if (depTaskId !== targetTaskId && boxById.has(depTaskId) && boxById.has(targetTaskId)) {
           const edgeId = `dep-${depTaskId}-${targetTaskId}`
           if (!edges.some((e) => e.id === edgeId)) {
+            const srcB = boxById.get(depTaskId)
+            const tgtB = boxById.get(targetTaskId)
+            const h = pickRadialHandles({ x: srcB.cx, y: srcB.cy }, { x: tgtB.cx, y: tgtB.cy })
             edges.push({
               id: edgeId,
               source: depTaskId,
               target: targetTaskId,
+              sourceHandle: h.sourceHandle,
+              targetHandle: h.targetHandle,
               animated: true,
               markerEnd: {
                 type: MarkerType.ArrowClosed,
@@ -503,7 +697,7 @@ function buildPinBoardLayout(
 
 // ── Inner Flow Canvas Component ───────────────────────────────────────────────
 function MindmapFlow({ items, loadSchedule }) {
-  const [filter, setFilter] = useState('all')
+  const [filter, setFilter] = useState('today')
   const [search, setSearch] = useState('')
   const [nodes, setNodes, onNodesChange] = useNodesState([])
   const [edges, setEdges, onEdgesChange] = useEdgesState([])
@@ -601,6 +795,15 @@ function MindmapFlow({ items, loadSchedule }) {
         const sTime = i.start_time || i.event_datetime
         return sTime && dayjs(sTime).format('YYYY-MM-DD') === today
       })
+    } else if (filter === 'week') {
+      const weekStart = dayjs().startOf('isoWeek')
+      const weekEnd = weekStart.add(6, 'day').endOf('day')
+      result = result.filter((i) => {
+        const sTime = i.start_time || i.event_datetime
+        if (!sTime) return false
+        const d = dayjs(sTime)
+        return (d.isSame(weekStart, 'day') || d.isAfter(weekStart)) && (d.isSame(weekEnd, 'day') || d.isBefore(weekEnd))
+      })
     }
 
     if (search.trim()) {
@@ -620,7 +823,7 @@ function MindmapFlow({ items, loadSchedule }) {
   )
 
   const handleAutoAdjust = useCallback(() => {
-    const { nodes: newNodes, edges: newEdges } = buildPinBoardLayout(filteredItems, {
+    const { nodes: newNodes, edges: newEdges } = buildRadialMindMapLayout(filteredItems, filter, {
       onComplete: handleComplete,
       onReschedule: handleReschedule,
       onDelete: handleDelete,
@@ -628,12 +831,13 @@ function MindmapFlow({ items, loadSchedule }) {
     })
     setNodes(newNodes)
     setEdges(newEdges)
-    showToast('Layout auto-adjusted to grid ✓')
+    showToast('Mind Map centered & spread outward ✓')
     setTimeout(() => {
-      rfInstance.current?.fitView({ padding: 0.16, maxZoom: 1.0, duration: 400 })
+      rfInstance.current?.fitView({ padding: 0.14, maxZoom: 1.0, duration: 400 })
     }, 60)
   }, [
     filteredItems,
+    filter,
     handleComplete,
     handleReschedule,
     handleDelete,
@@ -644,7 +848,7 @@ function MindmapFlow({ items, loadSchedule }) {
   ])
 
   useEffect(() => {
-    const { nodes: newNodes, edges: newEdges } = buildPinBoardLayout(filteredItems, {
+    const { nodes: newNodes, edges: newEdges } = buildRadialMindMapLayout(filteredItems, filter, {
       onComplete: handleComplete,
       onReschedule: handleReschedule,
       onDelete: handleDelete,
@@ -654,10 +858,11 @@ function MindmapFlow({ items, loadSchedule }) {
     setEdges(newEdges)
 
     setTimeout(() => {
-      rfInstance.current?.fitView({ padding: 0.16, maxZoom: 1.0, duration: 350 })
+      rfInstance.current?.fitView({ padding: 0.14, maxZoom: 1.0, duration: 350 })
     }, 150)
   }, [
     filteredItems,
+    filter,
     handleComplete,
     handleReschedule,
     handleDelete,
@@ -703,7 +908,9 @@ function MindmapFlow({ items, loadSchedule }) {
           </span>
           <div className="h-3 w-px bg-white/15" />
           <div className="flex items-center gap-2 text-[10px] font-mono">
-            <span className="text-cyan-300 font-medium">{stats.total} nodes</span>
+            <span className="text-cyan-300 font-medium">{filteredItems.length} shown</span>
+            <span className="text-slate-500">·</span>
+            <span className="text-slate-400">{stats.total} total</span>
             <span className="text-slate-500">·</span>
             <span className="text-emerald-400 font-medium">✓ {stats.completed}</span>
             {stats.pending > 0 && (
@@ -732,8 +939,9 @@ function MindmapFlow({ items, loadSchedule }) {
             onChange={(e) => setFilter(e.target.value)}
             className="bg-transparent text-xs text-slate-200 font-medium px-2 py-1 focus:outline-none cursor-pointer rounded-full"
           >
-            <option value="all" className="bg-[#12141c] text-white">All Pins ({items.length})</option>
             <option value="today" className="bg-[#12141c] text-white">Today Only</option>
+            <option value="week" className="bg-[#12141c] text-white">This Week</option>
+            <option value="all" className="bg-[#12141c] text-white">All Pins ({items.length})</option>
             <option value="pending" className="bg-[#12141c] text-white">Pending</option>
             <option value="critical" className="bg-[#12141c] text-white">Urgent</option>
             <option value="completed" className="bg-[#12141c] text-white">Completed</option>
@@ -950,6 +1158,9 @@ export default function CalendarMindmap() {
 
   useEffect(() => {
     loadSchedule()
+    const onUpdated = () => loadSchedule()
+    window.addEventListener('chrona-schedule-updated', onUpdated)
+    return () => window.removeEventListener('chrona-schedule-updated', onUpdated)
   }, [loadSchedule])
 
   if (loading && items.length === 0) {

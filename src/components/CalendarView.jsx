@@ -8,7 +8,7 @@ dayjs.extend(isoWeek)
 const START_HOUR = 6
 const END_HOUR = 23
 const HOURS = Array.from({ length: END_HOUR - START_HOUR + 1 }, (_, i) => i + START_HOUR)
-const HOUR_HEIGHT = 64
+const HOUR_HEIGHT = 76
 
 function getMovabilityStyle(ev) {
   const movability = ev.movability || (ev.flexibility === false ? 'immovable' : 'fluid')
@@ -17,66 +17,69 @@ function getMovabilityStyle(ev) {
 
   if (isCompleted) {
     return {
-      border: '1px solid rgba(52, 211, 153, 0.28)',
+      border: '1px solid rgba(52, 211, 153, 0.18)',
       borderLeft: '3px solid #10b981',
-      bg: 'linear-gradient(145deg, rgba(16, 42, 32, 0.8), rgba(10, 24, 20, 0.9))',
-      badge: '✓ Fulfilled',
+      bg: 'rgba(14, 34, 28, 0.54)',
+      badge: '✓ Done',
       badgeColor: '#34d399',
     }
   }
   if (movability === 'immovable') {
     return {
-      border: '1px solid rgba(255, 255, 255, 0.18)',
-      borderLeft: '3px solid #f8fafc',
-      bg: 'linear-gradient(145deg, rgba(30, 36, 50, 0.8), rgba(16, 20, 30, 0.9))',
-      badge: '◈ Anchor',
-      badgeColor: '#f8fafc',
+      border: '1px solid rgba(255, 255, 255, 0.08)',
+      borderLeft: '3px solid rgba(226, 232, 240, 0.72)',
+      bg: 'rgba(24, 30, 44, 0.62)',
+      badge: 'Anchor',
+      badgeColor: '#cbd5e1',
     }
   }
   if (movability === 'negotiable') {
     return {
-      border: '1px solid rgba(245, 158, 11, 0.28)',
+      border: '1px solid rgba(245, 158, 11, 0.2)',
       borderLeft: '3px solid #f59e0b',
-      bg: 'linear-gradient(145deg, rgba(46, 32, 16, 0.8), rgba(24, 18, 10, 0.9))',
-      badge: '✧ Priority',
+      bg: 'rgba(40, 28, 16, 0.62)',
+      badge: 'Priority',
       badgeColor: '#fbbf24',
     }
   }
   return {
-    border: isSuggested ? '1px dashed rgba(56, 189, 248, 0.38)' : '1px solid rgba(56, 189, 248, 0.25)',
+    border: isSuggested ? '1px dashed rgba(56, 189, 248, 0.34)' : '1px solid rgba(56, 189, 248, 0.18)',
     borderLeft: '3px solid #38bdf8',
-    bg: 'linear-gradient(145deg, rgba(16, 36, 54, 0.8), rgba(10, 22, 34, 0.9))',
-    badge: isSuggested ? '✦ Suggested' : '✦ Fluid',
+    bg: 'rgba(15, 32, 48, 0.62)',
+    badge: isSuggested ? 'Suggested' : 'Fluid',
     badgeColor: '#38bdf8',
   }
 }
 
 function TransitionGapPill({ prevEvent, nextEvent }) {
+  const explicitReason = nextEvent.transition_reason || prevEvent.post_transition_reason
+  if (!explicitReason) return null
+
   const prevEnd = dayjs(prevEvent.end_time)
   const nextStart = dayjs(nextEvent.start_time)
   const gapMins = nextStart.diff(prevEnd, 'minute')
 
-  if (gapMins < 5 || gapMins > 120) return null
+  if (gapMins < 10 || gapMins > 90) return null
 
-  const topOffset = ((prevEnd.hour() - START_HOUR) * HOUR_HEIGHT) + (prevEnd.minute() / 60) * HOUR_HEIGHT
-  const height = Math.max((gapMins / 60) * HOUR_HEIGHT, 22)
-  const reason = nextEvent.transition_reason || prevEvent.post_transition_reason || `${gapMins}m transition & recovery`
+  const topOffset = ((prevEnd.hour() - START_HOUR) * HOUR_HEIGHT) + (prevEnd.minute() / 60) * HOUR_HEIGHT + 2
+  const maxAvailHeight = Math.max(0, (gapMins / 60) * HOUR_HEIGHT - 4)
+  if (maxAvailHeight < 14) return null
 
   return (
     <div
-      className="absolute left-1 right-1 rounded-lg px-2 flex items-center gap-1.5 overflow-hidden pointer-events-auto backdrop-blur-sm"
+      className="absolute left-1.5 right-1.5 rounded-md px-2 flex items-center gap-1.5 overflow-hidden pointer-events-auto"
       style={{
         top: `${topOffset}px`,
-        height: `${height}px`,
-        background: 'repeating-linear-gradient(45deg, rgba(245,158,11,0.08), rgba(245,158,11,0.08) 6px, rgba(245,158,11,0.16) 6px, rgba(245,158,11,0.16) 12px)',
-        border: '1px dashed rgba(245, 158, 11, 0.35)',
+        height: `${Math.min(maxAvailHeight, 26)}px`,
+        background: 'rgba(245, 158, 11, 0.08)',
+        border: '1px dashed rgba(245, 158, 11, 0.24)',
         zIndex: 5,
       }}
-      title={reason}
+      title={explicitReason}
     >
-      <span className="text-[10px]">🧭</span>
-      <span className="text-[9px] font-mono text-amber-200/95 truncate">
-        {gapMins}m buffer · {reason}
+      <span className="w-1.5 h-1.5 rounded-full bg-amber-400/80 flex-shrink-0" />
+      <span className="text-[9px] font-mono text-amber-200/85 truncate">
+        {gapMins}m · {explicitReason}
       </span>
     </div>
   )
@@ -96,9 +99,10 @@ function EventChip({
   const [isHovered, setIsHovered] = useState(false)
   const start = dayjs(event.start_time || event.event_datetime)
   const end = event.end_time ? dayjs(event.end_time) : start.add(event.duration_minutes || 60, 'minute')
-  const duration = Math.max(end.diff(start, 'minute'), 30)
-  const topOffset = Math.max(0, ((start.hour() - START_HOUR) * HOUR_HEIGHT) + (start.minute() / 60) * HOUR_HEIGHT)
-  const baseHeight = Math.max((duration / 60) * HOUR_HEIGHT, 40)
+  const rawDuration = Math.max(end.diff(start, 'minute'), 15)
+  const topOffset = Math.max(0, ((start.hour() - START_HOUR) * HOUR_HEIGHT) + (start.minute() / 60) * HOUR_HEIGHT + 1)
+  const slotHeight = Math.max((rawDuration / 60) * HOUR_HEIGHT - 3, 20)
+  const isCompact = rawDuration <= 35 && !isHovered
   const visual = getMovabilityStyle(event)
   const isMovable = (event.movability || (event.flexibility === false ? 'immovable' : 'fluid')) !== 'immovable'
 
@@ -112,47 +116,62 @@ function EventChip({
         setIsHovered(false)
         if (onHoverEnd) onHoverEnd()
       }}
-      className="rounded-xl px-2.5 py-1.5 transition-all duration-200 flex flex-col justify-between backdrop-blur-2xl shadow-md cursor-pointer select-none"
+      className={`rounded-lg transition-all duration-150 flex flex-col justify-center backdrop-blur-md cursor-pointer select-none overflow-hidden ${
+        isCompact ? 'px-2 py-0.5' : 'px-2.5 py-1.5 justify-between'
+      }`}
       style={{
         position: 'absolute',
         top: `${topOffset}px`,
-        left: '3px',
-        right: '3px',
-        height: isHovered ? 'auto' : `${baseHeight}px`,
-        minHeight: isHovered ? `${Math.max(baseHeight, 94)}px` : undefined,
+        left: '4px',
+        right: '4px',
+        height: isHovered ? 'auto' : `${slotHeight}px`,
+        minHeight: isHovered ? `${Math.max(slotHeight, 92)}px` : undefined,
         zIndex: isHovered ? 40 : 10,
-        background: isHovered ? 'rgba(18, 20, 32, 0.98)' : visual.bg,
-        border: visual.border,
+        background: isHovered ? 'rgba(18, 21, 32, 0.96)' : visual.bg,
+        border: isHovered ? '1px solid rgba(255,255,255,0.22)' : visual.border,
         borderLeft: visual.borderLeft,
         boxShadow: isHovered
-          ? '0 16px 36px -6px rgba(0, 0, 0, 0.75), 0 0 1px 1px rgba(255, 255, 255, 0.15)'
-          : '0 2px 8px rgba(0, 0, 0, 0.3)',
+          ? '0 14px 32px -6px rgba(0, 0, 0, 0.72)'
+          : '0 1px 4px rgba(0, 0, 0, 0.22)',
       }}
     >
-      <div className="flex items-start justify-between gap-1.5 w-full">
-        <div className="min-w-0 flex-1">
-          <p className={`text-xs font-semibold ${isHovered ? 'whitespace-normal text-white' : 'truncate text-slate-100'} ${event.status === 'completed' ? 'line-through opacity-60 text-slate-400' : ''}`}>
+      {isCompact ? (
+        <div className="flex items-center justify-between gap-2 w-full min-w-0">
+          <p className={`text-[11px] font-medium truncate ${event.status === 'completed' ? 'line-through opacity-55 text-slate-400' : 'text-slate-100'}`}>
             {event.title}
           </p>
-          <div className="text-[10px] font-mono text-slate-300 mt-0.5 flex items-center gap-1.5 flex-wrap whitespace-nowrap">
-            <span>{start.format('h:mm A')} – {end.format('h:mm A')}</span>
-            {isHovered && (
-              <span className="text-[9px] text-amber-300/90 bg-white/10 px-1.5 py-0.5 rounded-sm border border-white/15">
-                {duration}m
-              </span>
-            )}
-            {event.location && event.location !== 'home' ? (
-              <span className="text-slate-400">· 📍 {event.location}</span>
-            ) : null}
-          </div>
+          <span className="text-[9px] font-mono text-slate-400 flex-shrink-0">
+            {start.format('h:mm A')}
+          </span>
         </div>
-        <span
-          className="text-[8px] font-bold px-1.5 py-0.5 rounded-full uppercase tracking-wider flex-shrink-0"
-          style={{ background: 'rgba(0,0,0,0.5)', color: visual.badgeColor, border: `1px solid ${visual.badgeColor}44` }}
-        >
-          {visual.badge}
-        </span>
-      </div>
+      ) : (
+        <div className="flex items-start justify-between gap-1.5 w-full min-w-0">
+          <div className="min-w-0 flex-1">
+            <p className={`text-xs font-medium leading-tight ${isHovered ? 'whitespace-normal text-white' : 'truncate text-slate-100'} ${event.status === 'completed' ? 'line-through opacity-55 text-slate-400' : ''}`}>
+              {event.title}
+            </p>
+            <div className="text-[10px] font-mono text-slate-400 mt-0.5 flex items-center gap-1.5 flex-wrap whitespace-nowrap">
+              <span>{start.format('h:mm A')} – {end.format('h:mm A')}</span>
+              {isHovered && (
+                <span className="text-[9px] text-amber-300/90 bg-white/10 px-1.5 py-0.5 rounded-sm border border-white/10">
+                  {rawDuration}m
+                </span>
+              )}
+              {(event.venue || (event.location && event.location !== 'home')) ? (
+                <span className="text-slate-400 truncate max-w-[120px]">· {event.venue || event.location}</span>
+              ) : null}
+            </div>
+          </div>
+          {(isHovered || isColumnHovered || rawDuration >= 90) && (
+            <span
+              className="text-[8px] font-semibold px-1.5 py-0.5 rounded-full uppercase tracking-wider flex-shrink-0"
+              style={{ background: 'rgba(0,0,0,0.35)', color: visual.badgeColor }}
+            >
+              {visual.badge}
+            </span>
+          )}
+        </div>
+      )}
 
       {isHovered && (
         <div className="flex items-center gap-1.5 pt-2 mt-2 border-t border-white/10 w-full animate-fade-in flex-wrap">
@@ -240,7 +259,8 @@ export default function CalendarView() {
 
   useEffect(() => {
     if (!loading && gridRef.current) {
-      const scrollTo = Math.max(0, (dayjs().hour() - START_HOUR - 1) * HOUR_HEIGHT)
+      const targetHour = Math.min(Math.max(dayjs().hour() - 2, 7.5), 14.5)
+      const scrollTo = Math.max(0, (targetHour - START_HOUR) * HOUR_HEIGHT)
       gridRef.current.scrollTop = scrollTo
     }
   }, [loading])
