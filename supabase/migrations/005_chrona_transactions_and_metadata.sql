@@ -90,7 +90,13 @@ SET search_path = public
 AS $$
 DECLARE
   v_row public.schedule_locks%ROWTYPE;
-  v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  v_claims_txt TEXT := NULLIF(current_setting('request.jwt.claims', true), '');
+  v_role TEXT := COALESCE(
+    NULLIF((SELECT auth.role()), ''),
+    CASE WHEN v_claims_txt IS NOT NULL AND left(v_claims_txt, 1) = '{' THEN v_claims_txt::jsonb ->> 'role' ELSE NULL END,
+    NULLIF(current_setting('request.jwt.claim.role', true), ''),
+    ''
+  );
   v_uid TEXT := COALESCE((SELECT auth.uid())::text, '');
 BEGIN
   IF v_role <> 'service_role' AND (v_uid = '' OR p_lock_key <> ('user:' || v_uid)) THEN
@@ -131,7 +137,13 @@ SET search_path = public
 AS $$
 DECLARE
   v_updated INT;
-  v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  v_claims_txt TEXT := NULLIF(current_setting('request.jwt.claims', true), '');
+  v_role TEXT := COALESCE(
+    NULLIF((SELECT auth.role()), ''),
+    CASE WHEN v_claims_txt IS NOT NULL AND left(v_claims_txt, 1) = '{' THEN v_claims_txt::jsonb ->> 'role' ELSE NULL END,
+    NULLIF(current_setting('request.jwt.claim.role', true), ''),
+    ''
+  );
   v_uid TEXT := COALESCE((SELECT auth.uid())::text, '');
 BEGIN
   IF v_role <> 'service_role' AND (v_uid = '' OR p_lock_key <> ('user:' || v_uid)) THEN
@@ -163,7 +175,13 @@ SET search_path = public
 AS $$
 DECLARE
   v_released INT;
-  v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  v_claims_txt TEXT := NULLIF(current_setting('request.jwt.claims', true), '');
+  v_role TEXT := COALESCE(
+    NULLIF((SELECT auth.role()), ''),
+    CASE WHEN v_claims_txt IS NOT NULL AND left(v_claims_txt, 1) = '{' THEN v_claims_txt::jsonb ->> 'role' ELSE NULL END,
+    NULLIF(current_setting('request.jwt.claim.role', true), ''),
+    ''
+  );
   v_uid TEXT := COALESCE((SELECT auth.uid())::text, '');
 BEGIN
   IF v_role <> 'service_role' AND (v_uid = '' OR p_lock_key <> ('user:' || v_uid)) THEN
@@ -192,7 +210,13 @@ SET search_path = public
 AS $$
 DECLARE
   v_row public.schedule_idempotency%ROWTYPE;
-  v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  v_claims_txt TEXT := NULLIF(current_setting('request.jwt.claims', true), '');
+  v_role TEXT := COALESCE(
+    NULLIF((SELECT auth.role()), ''),
+    CASE WHEN v_claims_txt IS NOT NULL AND left(v_claims_txt, 1) = '{' THEN v_claims_txt::jsonb ->> 'role' ELSE NULL END,
+    NULLIF(current_setting('request.jwt.claim.role', true), ''),
+    ''
+  );
 BEGIN
   IF v_role <> 'service_role' AND (SELECT auth.uid()) IS DISTINCT FROM p_user_id THEN
     RAISE EXCEPTION 'Unauthorized idempotency lookup';
@@ -224,7 +248,13 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  v_claims_txt TEXT := NULLIF(current_setting('request.jwt.claims', true), '');
+  v_role TEXT := COALESCE(
+    NULLIF((SELECT auth.role()), ''),
+    CASE WHEN v_claims_txt IS NOT NULL AND left(v_claims_txt, 1) = '{' THEN v_claims_txt::jsonb ->> 'role' ELSE NULL END,
+    NULLIF(current_setting('request.jwt.claim.role', true), ''),
+    ''
+  );
 BEGIN
   IF v_role <> 'service_role' AND (SELECT auth.uid()) IS DISTINCT FROM p_user_id THEN
     RAISE EXCEPTION 'Unauthorized idempotency store';
@@ -266,7 +296,13 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_role TEXT := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  v_claims_txt TEXT := NULLIF(current_setting('request.jwt.claims', true), '');
+  v_role TEXT := COALESCE(
+    NULLIF((SELECT auth.role()), ''),
+    CASE WHEN v_claims_txt IS NOT NULL AND left(v_claims_txt, 1) = '{' THEN v_claims_txt::jsonb ->> 'role' ELSE NULL END,
+    NULLIF(current_setting('request.jwt.claim.role', true), ''),
+    ''
+  );
   v_eff_lock TEXT := COALESCE(p_lock_key, 'user:' || p_user_id::text);
   v_lock public.schedule_locks%ROWTYPE;
   v_existing_idem JSONB;
@@ -313,7 +349,8 @@ BEGIN
     FROM public.schedule_idempotency
     WHERE user_id = p_user_id AND idempotency_key = p_idempotency_key AND expires_at >= NOW();
     IF v_existing_idem IS NOT NULL THEN
-      RETURN v_existing_idem || jsonb_build_object('idempotent_replay', true);
+      RETURN (CASE WHEN v_existing_idem ? '__mutation' THEN v_existing_idem->'__mutation' ELSE v_existing_idem END)
+        || jsonb_build_object('idempotent_replay', true);
     END IF;
   END IF;
 
