@@ -1479,7 +1479,29 @@ export function runCronosAdaptiveRepairJS({
       split_group_id: it.split_group_id || it.id || it.title,
     }))
 
-  const validation = validatePlanJS(resultingFlexPlan, allPreserved, futureWindows, {
+  // Include working windows for any extra days containing pre-existing untouched flexible items so multi-day schedules validate accurately
+  const extraFlexDates = new Set(
+    resultingFlexPlan
+      .map((it) => localDateStrFromMs(parseIsoMs(it.start_time), offsetMin))
+      .filter((d) => d && !futureWindows.some((w) => w.dayStr === d))
+  )
+  const extraWindows = []
+  for (const dStr of extraFlexDates) {
+    extraWindows.push(
+      ...buildWorkingWindowsJS({
+        startDateStr: dStr,
+        horizonDays: 1,
+        wakeTime,
+        sleepTime,
+        unavailableWindows,
+        tzCtx,
+        minStartMs: 0,
+      })
+    )
+  }
+  const validationWindows = extraWindows.length > 0 ? [...extraWindows, ...futureWindows] : futureWindows
+
+  const validation = validatePlanJS(resultingFlexPlan, allPreserved, validationWindows, {
     originalFixedMap,
     expectedDurations,
     checkFixedInternal: true,
