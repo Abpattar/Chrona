@@ -135,24 +135,12 @@ export default function Dashboard() {
     return [...list].sort((a, b) => new Date(a.start_time || 0) - new Date(b.start_time || 0))
   }, [ctx])
 
-  const upcomingItems = useMemo(() => {
-    const list = ctx?.this_week || []
-    const todayStr = currentTime.format('YYYY-MM-DD')
-    return list
-      .filter((it) => {
-        if (!it.start_time) return false
-        const itDay = dayjs(it.start_time).format('YYYY-MM-DD')
-        return itDay !== todayStr
-      })
-      .sort((a, b) => new Date(a.start_time || 0) - new Date(b.start_time || 0))
-  }, [ctx, currentTime])
-
-  // Real backend tasks only — demo crypto data removed
+  // Today page focuses strictly on today's schedule items
   const allActiveTasks = useMemo(() => {
     const backendTasks = []
     const seenIds = new Set()
 
-    for (const t of [...todayItems, ...upcomingItems]) {
+    for (const t of todayItems) {
       if (t.status === 'completed' || t.status === 'cancelled') continue
       const key = t.id || `${(t.title || '').toLowerCase()}-${t.start_time || ''}`
       if (!seenIds.has(key)) {
@@ -162,12 +150,12 @@ export default function Dashboard() {
     }
 
     return backendTasks
-  }, [todayItems, upcomingItems])
+  }, [todayItems])
 
-  const completedCount = useMemo(() => {
-    const list = [...(ctx?.today || []), ...(ctx?.this_week || [])]
-    return list.filter((it) => it.status === 'completed').length
-  }, [ctx])
+  const completedCount = useMemo(
+    () => todayItems.filter((it) => it.status === 'completed').length,
+    [todayItems]
+  )
 
   const skyTheme = getSkyTheme(currentTime.hour())
 
