@@ -438,6 +438,24 @@ function getSlotTimePreferenceScore(slotStartMs, prefPeriod, tzCtx) {
   return band === prefPeriod ? -25 : 0
 }
 
+function toBusyIntervals(occupied = [], targetTask = null) {
+  const out = []
+  for (const occ of occupied) {
+    if (!occ || occ.status === 'cancelled' || occ.status === 'skipped' || occ.status === 'unschedulable') continue
+    const os = parseIsoMs(occ.start_time ?? occ.start)
+    let oe = parseIsoMs(occ.end_time ?? occ.end)
+    if (occ.status === 'completed' && occ.actual_end) {
+      const ae = parseIsoMs(occ.actual_end)
+      if (!Number.isNaN(ae) && ae < oe) oe = ae
+    }
+    if (Number.isNaN(os) || Number.isNaN(oe) || oe <= os) continue
+    const gapAfter = targetTask ? requiredGapMinutesBetween(occ, targetTask) * 60000 : 0
+    const gapBefore = targetTask ? requiredGapMinutesBetween(targetTask, occ) * 60000 : 0
+    out.push([os - gapBefore, oe + gapAfter])
+  }
+  return out
+}
+
 export function findBestWindowForDuration({
   durMin,
   workingWindows,
@@ -450,13 +468,7 @@ export function findBestWindowForDuration({
   taskObj,
 }) {
   const durMs = durMin * 60000
-  const busyIntervals = occupied.map((occ) => {
-    const os = parseIsoMs(occ.start_time ?? occ.start)
-    const oe = parseIsoMs(occ.end_time ?? occ.end)
-    const gapAfter = requiredGapMinutesBetween(occ, taskObj) * 60000
-    const gapBefore = requiredGapMinutesBetween(taskObj, occ) * 60000
-    return [os - gapBefore, oe + gapAfter]
-  })
+  const busyIntervals = toBusyIntervals(occupied, taskObj)
   const freeWindows = subtractIntervals(
     workingWindows.map((w) => [w.start, w.end]),
     busyIntervals
@@ -508,13 +520,7 @@ function trySplitPlacement({
   if (totalDur < 45) return null
 
   const minBlock = totalDur >= 90 ? 30 : 25
-  const busyIntervals = occupied.map((occ) => {
-    const os = parseIsoMs(occ.start_time ?? occ.start)
-    const oe = parseIsoMs(occ.end_time ?? occ.end)
-    const gapAfter = requiredGapMinutesBetween(occ, task) * 60000
-    const gapBefore = requiredGapMinutesBetween(task, occ) * 60000
-    return [os - gapBefore, oe + gapAfter]
-  })
+  const busyIntervals = toBusyIntervals(occupied, task)
   const freeWindows = subtractIntervals(
     workingWindows.map((w) => [w.start, w.end]),
     busyIntervals
@@ -567,7 +573,9 @@ export function scheduleBatchEDFJS({
   const unavailableWindows = Array.isArray(userPrefs.unavailable_windows) ? userPrefs.unavailable_windows : []
   const nowMs = tzCtx?.now ? tzCtx.now.getTime() : Date.now()
 
-  const activeExisting = (existingItems || []).filter((it) => it && it.status !== 'cancelled' && it.status !== 'unschedulable')
+  const activeExisting = (existingItems || []).filter(
+    (it) => it && it.status !== 'cancelled' && it.status !== 'skipped' && it.status !== 'unschedulable'
+  )
   const fixedItems = activeExisting.filter((it) => isFixedCommitmentJS(it))
   const existingFlex = activeExisting.filter((it) => !isFixedCommitmentJS(it))
 
@@ -871,9 +879,19 @@ export function runCronosAdaptiveRepairJS({
   const unschedulablePool = (allItems || []).filter(
     (it) => it && it.status === 'unschedulable'
   )
-  const active = (allItems || []).filter(
-    (it) => it && it.status !== 'cancelled' && it.status !== 'unschedulable' && !Number.isNaN(parseIsoMs(it.start_time)) && !Number.isNaN(parseIsoMs(it.end_time))
-  )
+  const active = []
+  for (const it of allItems || []) {
+    if (!it || it.status === 'cancelled' || it.status === 'skipped' || it.status === 'unschedulable') continue
+    const sMs = parseIsoMs(it.start_time)
+    let eMs = parseIsoMs(it.end_time)
+    if (Number.isNaN(sMs) || Number.isNaN(eMs)) continue
+    if (it.status === 'completed' && it.actual_end) {
+      const aeMs = parseIsoMs(it.actual_end)
+      if (!Number.isNaN(aeMs) && aeMs < eMs) eMs = aeMs
+    }
+    if (eMs <= sMs) continue
+    active.push(eMs !== parseIsoMs(it.end_time) ? { ...it, end_time: new Date(eMs).toISOString() } : it)
+  }
   if (disruptionItem && !Number.isNaN(parseIsoMs(disruptionItem.start_time))) {
     const disS = parseIsoMs(disruptionItem.start_time)
     const disE = parseIsoMs(disruptionItem.end_time) || disS + 60 * 60000

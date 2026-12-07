@@ -1095,9 +1095,18 @@ export default async function handler(req, res) {
         }
 
         const actualEndIso = body.actual_end ? new Date(body.actual_end).toISOString() : new Date().toISOString()
+        let trimmedEndIso = undefined
+        if (isComplete && existing.start_time && existing.end_time) {
+          const sMs = new Date(existing.start_time).getTime()
+          const eMs = new Date(existing.end_time).getTime()
+          const aeMs = new Date(actualEndIso).getTime()
+          if (!Number.isNaN(aeMs) && aeMs < eMs && aeMs > sMs) {
+            trimmedEndIso = actualEndIso
+          }
+        }
         const patch = toDbSchedulePatch({
           status: isComplete ? 'completed' : 'skipped',
-          ...(isComplete ? { actual_end: actualEndIso, remaining_duration_minutes: 0 } : {}),
+          ...(isComplete ? { actual_end: actualEndIso, remaining_duration_minutes: 0, ...(trimmedEndIso ? { end_time: trimmedEndIso } : {}) } : {}),
           completion_note: finalNote,
         })
 
