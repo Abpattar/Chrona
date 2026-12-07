@@ -48,6 +48,10 @@ import {
   makeSeriesExceptionOp,
   isoToLocalYmd,
 } from './_lib/chrona.js'
+import {
+  ensureDemoAccountJS,
+  resetDemoWorkspaceJS,
+} from './_lib/demo.js'
 
 export const config = {
   api: {
@@ -99,6 +103,19 @@ function otpDigest(userId, phone, code) {
   return crypto.createHmac('sha256', secret).update(`${userId}:${phone}:${code}`).digest('hex')
 }
 
+function resolveVirtualRecurringItem(rawAllItems = [], seriesList = [], itemId, tzCtx) {
+  const real = rawAllItems.find((it) => it.id === itemId)
+  if (real) return { item: real, isVirtual: false }
+  const m = /^rec:([^:]+):(\d{4}-\d{2}-\d{2})$/.exec(String(itemId || ''))
+  if (!m) return { item: null, isVirtual: false }
+  const [, seriesId, ymd] = m
+  const series = (seriesList || []).find((s) => s.id === seriesId)
+  if (!series) return { item: null, isVirtual: false }
+  const occs = expandSeriesOccurrences(series, ymd, ymd, tzCtx)
+  const hit = occs.find((o) => o.id === itemId && !o.skipped_by_vacation && !o.skipped_by_exception)
+  return { item: hit || null, isVirtual: Boolean(hit) }
+}
+
 function collectCronosCommitMutations({ changes = [], extraInserts = [], projected = [], baseUpdatesMap = new Map(), baseSeriesOps = [], userId }) {
   const updatesMap = new Map(baseUpdatesMap)
   const inserts = (extraInserts || []).map((ins) => toDbScheduleRow(ins, userId))
@@ -125,15 +142,18 @@ function collectCronosCommitMutations({ changes = [], extraInserts = [], project
       completion_note: c.reason,
     })
     if (tid.startsWith('rec:')) {
+      const basePatch = updatesMap.get(tid) || {}
+      updatesMap.delete(tid)
       const virt = projected.find((p) => p.id === tid) || {}
       inserts.push(
         toDbScheduleRow(
           {
             ...virt,
+            ...basePatch,
             ...patch,
-            title: c.title || virt.title,
+            title: c.title || basePatch.title || virt.title,
             task_type: virt.task_type || 'task',
-            priority: c.priority || virt.priority || 3,
+            priority: c.priority || basePatch.priority || virt.priority || 3,
             flexibility: virt.flexibility !== false,
             is_exception: true,
           },
@@ -152,6 +172,13 @@ function collectCronosCommitMutations({ changes = [], extraInserts = [], project
           reason: c.reason,
         })
       )
+    }
+  }
+  for (const [tid, patch] of [...updatesMap.entries()]) {
+    if (String(tid).startsWith('rec:')) {
+      updatesMap.delete(tid)
+      const virt = projected.find((p) => p.id === tid) || {}
+      inserts.push(toDbScheduleRow({ ...virt, ...patch, is_exception: true }, userId))
     }
   }
   return {
@@ -528,6 +555,13 @@ export default async function handler(req, res) {
         token_type: 'bearer',
         user: { id: created.user.id, email: guestEmail, ...meta },
       })
+    }
+
+    if (route === 'auth/demo' && req.method === 'POST') {
+      const body = await readJsonBody(req)
+      const demoTzCtx = getTimezoneContext(req, body)
+      const demoSession = await ensureDemoAccountJS(supabase, demoTzCtx)
+      return res.status(200).json(demoSession)
     }
 
     if (route === 'auth/me') {
@@ -1173,7 +1207,7 @@ export default async function handler(req, res) {
           const roll = await ensureRollingWindowMaterializedJS(supabase, userId, { rawItems: rawAllItems, seriesList: seriesListComp, userPrefs: meta, tzCtx, alreadyLocked: true }).catch(() => null)
           if (roll?.synced && Array.isArray(roll.rawItems)) allItems = roll.rawItems.map(enrichScheduleItem)
         }
-        const existing = allItems.find((it) => it.id === taskId)
+        const { item: existing, isVirtual } = resolveVirtualRecurringItem(allItems, seriesListComp, taskId, tzCtx)
         if (!existing) return { errorStatus: 404, body: { error: 'Task not found' } }
 
         let finalNote = body.note || (isComplete ? null : 'Deferred by user')
@@ -1217,7 +1251,9 @@ export default async function handler(req, res) {
           }
         }
 
-        const stagedAll = allItems.map((it) => (it.id === taskId ? { ...it, ...patch } : it))
+        const stagedAll = isVirtual
+          ? [...allItems, { ...existing, ...patch, is_exception: true }]
+          : allItems.map((it) => (it.id === taskId ? { ...it, ...patch } : it))
         const targetDay = existing.start_time ? isoToLocalYmd(existing.start_time, tzCtx.offsetMinutes) : tzCtx.localDateStr
         const projectedComp = triggerType
           ? projectSeriesIntoHorizon({
@@ -1258,7 +1294,7 @@ export default async function handler(req, res) {
         const stagedMut = collectCronosCommitMutations({
           changes: recovery?.changes,
           extraInserts: recovery?.inserts,
-          projected: projectedComp,
+          projected: isVirtual ? [existing, ...projectedComp] : projectedComp,
           baseUpdatesMap: new Map([[taskId, patch]]),
           baseSeriesOps,
           userId,
@@ -1300,11 +1336,18 @@ export default async function handler(req, res) {
             fetchRawActiveScheduleItems(supabase, userId),
             fetchRecurrenceSeriesJS(supabase, userId).catch(() => []),
           ])
-          const existing = allItems.find((it) => it.id === itemId)
+          const { item: existing, isVirtual } = resolveVirtualRecurringItem(allItems, seriesListDel, itemId, tzCtx)
           const remaining = allItems.filter((it) => it.id !== itemId)
           const targetDay = existing?.start_time ? isoToLocalYmd(existing.start_time, tzCtx.offsetMinutes) : tzCtx.localDateStr
+          const virtualSkipSeries = isVirtual && existing?.series_id
+            ? seriesListDel.map((s) =>
+                s.id === existing.series_id
+                  ? { ...s, exceptions: { ...(s.exceptions || {}), [existing.occurrence_date]: { type: 'skipped', reason: 'Cancelled occurrence' } } }
+                  : s
+              )
+            : seriesListDel
           const projectedDel = existing
-            ? projectSeriesIntoHorizon({ existingItems: remaining, seriesList: seriesListDel, targetDates: targetDay ? [targetDay] : [], startDateStr: targetDay || tzCtx.localDateStr, horizonDays: 14, userPrefs: meta, tzCtx })
+            ? projectSeriesIntoHorizon({ existingItems: remaining, seriesList: virtualSkipSeries, targetDates: targetDay ? [targetDay] : [], startDateStr: targetDay || tzCtx.localDateStr, horizonDays: 14, userPrefs: meta, tzCtx })
             : []
           const recovery = existing
             ? runCronosAdaptiveRepairJS({
@@ -1339,7 +1382,7 @@ export default async function handler(req, res) {
           await applyScheduleMutationsAtomicJS(supabase, userId, {
             inserts: stagedMut.inserts,
             updates: stagedMut.updates,
-            deletes: [itemId],
+            deletes: isVirtual ? [] : [itemId],
             seriesOps: stagedMut.seriesOps,
             lockKey: `user:${userId}`,
           })
@@ -1361,7 +1404,7 @@ export default async function handler(req, res) {
           fetchRecurrenceSeriesJS(supabase, userId).catch(() => []),
         ])
         const allItems = rawAllItems
-        const target = allItems.find((it) => it.id === itemId)
+        const { item: target, isVirtual } = resolveVirtualRecurringItem(allItems, seriesListPatch, itemId, tzCtx)
         if (!target) return { errorStatus: 404, body: { error: 'Schedule item not found' } }
 
         let nextStart = body.start_time !== undefined ? body.start_time : target.start_time
@@ -1395,8 +1438,10 @@ export default async function handler(req, res) {
           completion_note: body.completion_note,
         })
 
-        const stagedTarget = { ...target, ...allowed }
-        const stagedAll = allItems.map((it) => (it.id === itemId ? stagedTarget : it))
+        const stagedTarget = { ...target, ...allowed, ...(isVirtual ? { is_exception: true } : {}) }
+        const stagedAll = isVirtual
+          ? [...allItems, stagedTarget]
+          : allItems.map((it) => (it.id === itemId ? stagedTarget : it))
         const triggerType =
           delayMin > 0
             ? 'delay'
@@ -1456,7 +1501,7 @@ export default async function handler(req, res) {
         const stagedMut = collectCronosCommitMutations({
           changes: repair.changes,
           extraInserts: repair.inserts,
-          projected: projectedPatch,
+          projected: isVirtual ? [target, ...projectedPatch] : projectedPatch,
           baseUpdatesMap: new Map([[itemId, allowed]]),
           baseSeriesOps,
           userId,
@@ -1470,7 +1515,10 @@ export default async function handler(req, res) {
           lockKey: `user:${userId}`,
         })
 
-        const updatedRow = mut.updated.find((r) => r.id === itemId) || stagedTarget
+        const updatedRow =
+          (isVirtual
+            ? mut.inserted.find((r) => r.series_id === target.series_id && r.occurrence_date === target.occurrence_date)
+            : mut.updated.find((r) => r.id === itemId)) || stagedTarget
         return {
           status: 200,
           body: {
@@ -1573,6 +1621,20 @@ export default async function handler(req, res) {
           return { success: true, scope, series_updated: mut.series_updated?.length ? mut.series_updated : plan.seriesUpserts, notes: plan.notes }
         })
         return res.status(out.errorStatus || 200).json(out)
+      }
+    }
+
+    // ── DESIGNATED DEMO WORKSPACE RESET ─────────────────────────────────────
+    if (route === 'demo/reset' && req.method === 'POST') {
+      const authedUserId = await resolveUserId(req, res, true)
+      if (!authedUserId) return
+      const body = await readJsonBody(req)
+      const demoTzCtx = getTimezoneContext(req, body)
+      try {
+        const result = await resetDemoWorkspaceJS(supabase, authedUserId, demoTzCtx, { clearExisting: true })
+        return res.status(200).json(result)
+      } catch (err) {
+        return res.status(err.statusCode || 500).json({ detail: err.message || 'Demo reset failed' })
       }
     }
 

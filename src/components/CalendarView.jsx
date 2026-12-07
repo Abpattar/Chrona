@@ -233,6 +233,9 @@ export default function CalendarView() {
 
   useEffect(() => {
     fetchSchedule()
+    const onUpdated = () => fetchSchedule()
+    window.addEventListener('chrona-schedule-updated', onUpdated)
+    return () => window.removeEventListener('chrona-schedule-updated', onUpdated)
   }, [fetchSchedule])
 
   useEffect(() => {

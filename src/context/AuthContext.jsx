@@ -77,6 +77,13 @@ export function AuthProvider({ children }) {
     return res
   }
 
+  const demoLogin = async () => {
+    const res = await api.demoLogin()
+    setToken(res.access_token)
+    setUser(res.user)
+    return res
+  }
+
   const startOAuth = async (provider) => {
     const res = await api.oauthUrl(provider, window.location.origin)
     if (res?.url) {
@@ -102,6 +109,7 @@ export function AuthProvider({ children }) {
         login,
         signup,
         guestLogin,
+        demoLogin,
         startOAuth,
         logout,
         refreshProfile,

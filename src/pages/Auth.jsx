@@ -31,7 +31,7 @@ const SOCIAL_BUTTONS = [
 ]
 
 export default function Auth() {
-  const { login, signup, guestLogin, startOAuth } = useAuth()
+  const { login, signup, guestLogin, demoLogin, startOAuth } = useAuth()
   const [mode, setMode] = useState('login') // 'login' | 'signup'
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -88,6 +88,17 @@ export default function Auth() {
       await guestLogin(fullName)
     } catch (err) {
       setError(err.message || 'Could not start instant workspace')
+      setOauthLoading(null)
+    }
+  }
+
+  const handleDemoWorkspace = async () => {
+    setError(null)
+    setOauthLoading('demo')
+    try {
+      await demoLogin()
+    } catch (err) {
+      setError(err.message || 'Could not open 90-day demo workspace')
       setOauthLoading(null)
     }
   }
@@ -159,6 +170,20 @@ export default function Auth() {
               {oauthLoading === 'guest'
                 ? 'Creating Instant Workspace...'
                 : 'Continue Instantly (Free Guest Access)'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={loading || oauthLoading !== null}
+            onClick={handleDemoWorkspace}
+            className="w-full py-2 px-4 rounded-full bg-sky-500/12 hover:bg-sky-500/22 border border-sky-400/30 text-[11px] font-medium text-sky-100 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50"
+          >
+            <span>◈</span>
+            <span>
+              {oauthLoading === 'demo'
+                ? 'Loading 90-Day Demo Workspace...'
+                : 'Explore 90-Day Demo Schedule'}
             </span>
           </button>
         </div>

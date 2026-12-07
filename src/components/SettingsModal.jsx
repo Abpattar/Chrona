@@ -31,6 +31,7 @@ export default function SettingsModal({ initialTab = 'status', onClose }) {
   const [icsUrl, setIcsUrl] = useState('')
   const [todoistToken, setTodoistToken] = useState('')
   const [webhookUrl, setWebhookUrl] = useState('')
+  const [resettingDemo, setResettingDemo] = useState(false)
 
   const showBanner = (msg, type = 'success') => {
     setBanner({ msg, type })
@@ -475,12 +476,37 @@ export default function SettingsModal({ initialTab = 'status', onClose }) {
                       </div>
                     </div>
 
-                    <button
-                      type="submit"
-                      className="px-6 py-2.5 rounded-full text-xs font-semibold bg-[#1e1c19] hover:bg-[#2b2723] border border-amber-400/40 text-amber-100 shadow transition-all"
-                    >
-                      Save Profile Changes
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="submit"
+                        className="px-6 py-2.5 rounded-full text-xs font-semibold bg-[#1e1c19] hover:bg-[#2b2723] border border-amber-400/40 text-amber-100 shadow transition-all"
+                      >
+                        Save Profile Changes
+                      </button>
+
+                      {user?.is_demo_workspace && (
+                        <button
+                          type="button"
+                          disabled={resettingDemo}
+                          onClick={async () => {
+                            setResettingDemo(true)
+                            try {
+                              const res = await api.resetDemo()
+                              await loadSettingsData()
+                              window.dispatchEvent(new CustomEvent('chrona-schedule-updated'))
+                              showBanner(`Demo workspace restored (${res.series_count} series · ${res.projected_90_day_count} 90-day occurrences)`)
+                            } catch (err) {
+                              showBanner(err.message || 'Could not reset demo workspace', 'error')
+                            } finally {
+                              setResettingDemo(false)
+                            }
+                          }}
+                          className="px-5 py-2.5 rounded-full text-xs font-semibold bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-sky-100 transition-all disabled:opacity-50"
+                        >
+                          {resettingDemo ? 'Restoring 90-Day Demo...' : '↻ Reset 90-Day Demo Schedule'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </form>
               )}

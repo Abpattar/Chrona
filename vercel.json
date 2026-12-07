@@ -56,6 +56,10 @@
             "destination": "/api/v4?route=recurrence"
         },
         {
+            "source": "/api/demo/:rest*",
+            "destination": "/api/v4?route=demo/:rest*"
+        },
+        {
             "source": "/api/:rest*",
             "destination": "/api/:rest*"
         },

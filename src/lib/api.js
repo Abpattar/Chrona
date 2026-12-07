@@ -220,6 +220,26 @@ export const api = {
     return res
   },
 
+  demoLogin: async () => {
+    const res = await request('/api/auth/demo', {
+      method: 'POST',
+      body: JSON.stringify({
+        timezone: getClientTimezone(),
+        timezone_offset: getClientTimezoneOffset(),
+      }),
+    })
+    setAuthSession(res)
+    return res
+  },
+
+  resetDemo: () => request('/api/demo/reset', {
+    method: 'POST',
+    body: JSON.stringify({
+      timezone: getClientTimezone(),
+      timezone_offset: getClientTimezoneOffset(),
+    }),
+  }),
+
   updateMe: (data) => request('/api/auth/me', {
     method: 'PATCH',
     body: JSON.stringify(data),
